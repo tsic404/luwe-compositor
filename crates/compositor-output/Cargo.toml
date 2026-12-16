@@ -1,0 +1,15 @@
+[package]
+name = "compositor-output"
+description = "Domain output plans, tier admission and receipt settlement for luwe-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+compositor-core.workspace = true
+nix.workspace = true
+seatloom-protocol.workspace = true
+seatloom-sdk.workspace = true
+tempfile = "3"
+thiserror.workspace = true

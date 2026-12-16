@@ -9,6 +9,7 @@
 mod geometry;
 mod model;
 mod region;
+mod source;
 
 pub use geometry::{Point, Rect, Size, Transform};
 pub use model::{
@@ -16,3 +17,4 @@ pub use model::{
     SurfaceId, SurfaceSnapshot, WindowId, WindowSnapshot,
 };
 pub use region::Region;
+pub use source::{FrameSources, SourceImage, SourcePixels};

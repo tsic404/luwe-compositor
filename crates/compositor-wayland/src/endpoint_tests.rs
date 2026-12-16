@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use compositor_core::{Point, Rect, Region, WindowId};
+use compositor_core::{FrameSources, Point, Rect, Region, WindowId};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
@@ -1156,4 +1157,173 @@ fn protocol_lifecycle_requests_are_handled() {
     );
     assert!(state.model().windows().is_empty());
     assert_eq!(state.connected_clients(), 0);
+}
+
+fn run_attach_sequence(
+    socket: PathBuf,
+    stages: Sender<u32>,
+    acks: Receiver<()>,
+) -> Result<(), String> {
+    let stream = UnixStream::connect(&socket).map_err(|error| error.to_string())?;
+    let conn = Connection::from_socket(stream).map_err(|error| error.to_string())?;
+    let mut state = ClientState {
+        keyboard_entered: Arc::new(AtomicBool::new(false)),
+        keyboard_left: Arc::new(AtomicBool::new(false)),
+        configure_serial: None,
+        auto_ack: true,
+        bogus_ack: false,
+    };
+    let (globals, mut queue) =
+        registry_queue_init::<ClientState>(&conn).map_err(|error| error.to_string())?;
+    let qh = queue.handle();
+    let compositor: wl_compositor::WlCompositor = globals
+        .bind(&qh, 1..=4, ())
+        .map_err(|error| error.to_string())?;
+    let shm: wl_shm::WlShm = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|error| error.to_string())?;
+    let wm_base: xdg_wm_base::XdgWmBase = globals
+        .bind(&qh, 1..=2, ())
+        .map_err(|error| error.to_string())?;
+    let surface = compositor.create_surface(&qh, ());
+    let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg.get_toplevel(&qh, ());
+    surface.commit();
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+
+    let stride = WINDOW_WIDTH as u32 * 4;
+    let size = stride * WINDOW_HEIGHT as u32;
+    let file = tempfile::tempfile().map_err(|e| e.to_string())?;
+    file.set_len(size as u64).map_err(|e| e.to_string())?;
+    let mut pixels = vec![0u8; size as usize];
+    for y in 0..WINDOW_HEIGHT as u32 {
+        for x in 0..WINDOW_WIDTH as u32 {
+            let offset = (y * stride + x * 4) as usize;
+            pixels[offset..offset + 4]
+                .copy_from_slice(&(0xff00_0000u32 | (y << 8) | x).to_le_bytes());
+        }
+    }
+    file.write_all_at(&pixels, 0).map_err(|e| e.to_string())?;
+    let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &qh,
+        (),
+    );
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT);
+    surface.commit();
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+    stages.send(1).ok();
+    acks.recv().ok();
+
+    // Attribute-only commit: no attach means the current buffer stays current.
+    let region = compositor.create_region(&qh, ());
+    region.add(0, 0, WINDOW_WIDTH / 2, WINDOW_HEIGHT / 2);
+    surface.set_input_region(Some(&region));
+    region.destroy();
+    surface.commit();
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+    stages.send(2).ok();
+    acks.recv().ok();
+
+    // An explicit null attach detaches the buffer.
+    surface.attach(None, 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+    stages.send(3).ok();
+    acks.recv().ok();
+    Ok(())
+}
+
+fn wait_stage(
+    endpoint: &mut Endpoint,
+    state: &mut EndpointState,
+    stages: &Receiver<u32>,
+    want: u32,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pump(endpoint, state);
+        if let Ok(stage) = stages.try_recv() {
+            assert_eq!(stage, want);
+            return;
+        }
+        assert!(Instant::now() < deadline, "stage {want} not reached");
+    }
+}
+
+#[test]
+fn a_commit_without_attach_keeps_the_captured_pixels() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("wayland-attach");
+    let (mut endpoint, mut state, _proc) = bind(&path);
+    let socket = endpoint.socket_path().to_path_buf();
+    let (stage_tx, stage_rx) = mpsc::channel();
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let client = thread::spawn(move || run_attach_sequence(socket, stage_tx, ack_rx));
+
+    wait_stage(&mut endpoint, &mut state, &stage_rx, 1);
+    assert!(run_until(
+        &mut endpoint,
+        &mut state,
+        |state| !state.model().surfaces().is_empty(),
+        Duration::from_secs(5)
+    ));
+    let surface = state.model().surfaces()[0].id;
+    let revision = state.model().surface(surface).expect("surface").revision;
+    let captured = {
+        let source = state.source(surface, revision).expect("captured pixels");
+        (source.width, source.height, source.bytes[0..4].to_vec())
+    };
+    assert_eq!(captured.0, WINDOW_WIDTH as u32);
+    assert_eq!(captured.2, 0xff00_0000u32.to_le_bytes().to_vec());
+    ack_tx.send(()).expect("ack");
+
+    wait_stage(&mut endpoint, &mut state, &stage_rx, 2);
+    assert!(run_until(
+        &mut endpoint,
+        &mut state,
+        |state| state
+            .model()
+            .surface(surface)
+            .is_some_and(|snapshot| snapshot.revision > revision),
+        Duration::from_secs(5)
+    ));
+    let newer = state.model().surface(surface).expect("surface").revision;
+    assert!(
+        newer > revision,
+        "the attribute commit advances the revision"
+    );
+    let retained = {
+        let source = state.source(surface, newer).expect("pixels retained");
+        source.bytes[0..4].to_vec()
+    };
+    assert_eq!(
+        retained, captured.2,
+        "a commit without attach keeps the current buffer pixels"
+    );
+    let window = state.model().windows()[0].clone();
+    assert!(window.mapped, "the window stays mapped");
+    ack_tx.send(()).expect("ack");
+
+    wait_stage(&mut endpoint, &mut state, &stage_rx, 3);
+    assert!(run_until(
+        &mut endpoint,
+        &mut state,
+        |state| !state.model().windows().iter().any(|window| window.mapped),
+        Duration::from_secs(5)
+    ));
+    let detached_revision = state.model().surface(surface).expect("surface").revision;
+    assert!(
+        state.source(surface, detached_revision).is_none(),
+        "an explicit null attach detaches the pixels"
+    );
+    assert!(!state.model().windows()[0].mapped);
+    ack_tx.send(()).expect("ack");
+    client.join().expect("client").expect("attach sequence");
 }

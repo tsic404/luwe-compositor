@@ -74,6 +74,11 @@ pub struct SurfaceSnapshot {
     pub revision: u64,
     pub buffer: Option<BufferInfo>,
     pub damage: Vec<Rect>,
+    /// Buffer scale the committed content is expressed in. Damage mapping to
+    /// logical coordinates needs it; 1 means one buffer pixel per logical unit.
+    pub scale: u32,
+    /// Buffer transform the committed content is expressed in.
+    pub transform: Transform,
     pub input_region: Option<Region>,
     pub opaque_region: Option<Region>,
 }
@@ -181,6 +186,7 @@ pub struct SessionModel {
     pointer_focus: Option<WindowId>,
     last_pointer: Option<Point>,
     placement_slots: i32,
+    commits: u64,
 }
 
 impl SessionModel {
@@ -196,11 +202,23 @@ impl SessionModel {
             pointer_focus: None,
             last_pointer: None,
             placement_slots: 0,
+            commits: 0,
         }
+    }
+
+    /// Number of surface commits applied since this model was created. The
+    /// output path uses it to tell whether the window tree may have changed.
+    pub fn commit_count(&self) -> u64 {
+        self.commits
     }
 
     pub fn endpoint_generation(&self) -> EndpointGeneration {
         self.endpoint_generation
+    }
+
+    /// Record a window-tree change that can affect the visible Domain image.
+    fn touch(&mut self) {
+        self.commits += 1;
     }
 
     fn allocate_serial(&mut self) -> u64 {
@@ -259,6 +277,7 @@ impl SessionModel {
             }
         }
         self.surfaces.retain(|_, surface| surface.client != client);
+        self.touch();
         Ok(removed)
     }
 
@@ -272,6 +291,7 @@ impl SessionModel {
         self.keyboard_focus = None;
         self.pointer_focus = None;
         self.last_pointer = None;
+        self.touch();
     }
 
     pub fn create_surface(&mut self, client: ClientId) -> Result<SurfaceId, ModelError> {
@@ -297,6 +317,7 @@ impl SessionModel {
                 removed.extend(self.remove_window(window));
             }
         }
+        self.touch();
         Ok(removed)
     }
 
@@ -306,7 +327,9 @@ impl SessionModel {
         if !self.windows.contains_key(&window) {
             return Err(ModelError::UnknownWindow(window));
         }
-        Ok(self.remove_window(window))
+        let removed = self.remove_window(window);
+        self.touch();
+        Ok(removed)
     }
 
     pub fn attach_buffer(
@@ -401,6 +424,7 @@ impl SessionModel {
         state.committed_opaque_region = state.pending_opaque_region.clone();
         state.committed_damage = std::mem::take(&mut state.pending_damage);
         state.revision += 1;
+        self.commits += 1;
 
         let client = state.client;
         let revision = state.revision;
@@ -581,6 +605,7 @@ impl SessionModel {
         if let Some(state) = self.windows.get_mut(&window) {
             state.parent = parent;
         }
+        self.touch();
         Ok(())
     }
 
@@ -642,6 +667,7 @@ impl SessionModel {
         state.geometry.x = point.x;
         state.geometry.y = point.y;
         state.origin_placed = true;
+        self.touch();
         Ok(())
     }
 
@@ -655,6 +681,7 @@ impl SessionModel {
         }
         self.remove_from_stack(window);
         self.stack.push(window);
+        self.touch();
         Ok(())
     }
 
@@ -662,6 +689,7 @@ impl SessionModel {
         match window {
             None => {
                 self.keyboard_focus = None;
+                self.touch();
                 Ok(())
             }
             Some(id) => {
@@ -670,6 +698,7 @@ impl SessionModel {
                     return Err(ModelError::WindowNotMapped(id));
                 }
                 self.keyboard_focus = Some(id);
+                self.touch();
                 Ok(())
             }
         }
@@ -790,6 +819,8 @@ impl SessionModel {
             revision: state.revision,
             buffer: state.committed_buffer,
             damage: state.committed_damage.clone(),
+            scale: state.committed_scale,
+            transform: state.committed_transform,
             input_region: state.committed_input_region.clone(),
             opaque_region: state.committed_opaque_region.clone(),
         })
