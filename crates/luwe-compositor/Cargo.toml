@@ -1,0 +1,21 @@
+[package]
+name = "luwe-compositor"
+description = "Per-login user compositor process for LUWE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+compositor-core.workspace = true
+compositor-wayland.workspace = true
+nix.workspace = true
+seatloom-protocol.workspace = true
+seatloom-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

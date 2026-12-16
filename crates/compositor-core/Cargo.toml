@@ -1,0 +1,10 @@
+[package]
+name = "compositor-core"
+description = "Domain-scoped window, surface, frame and focus facts for luwe-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true

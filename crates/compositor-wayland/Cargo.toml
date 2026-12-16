@@ -1,0 +1,19 @@
+[package]
+name = "compositor-wayland"
+description = "Native Wayland application endpoint for luwe-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+compositor-core.workspace = true
+nix.workspace = true
+thiserror.workspace = true
+wayland-backend.workspace = true
+wayland-protocols.workspace = true
+wayland-server.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+wayland-client = "0.31"

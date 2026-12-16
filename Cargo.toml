@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/compositor-core",
+    "crates/compositor-wayland",
+    "crates/luwe-compositor",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+compositor-core = { path = "crates/compositor-core" }
+compositor-wayland = { path = "crates/compositor-wayland" }
+seatloom-sdk = { git = "https://github.com/tsic404/seatloom", rev = "851e6d7fe00cc1acb37c96b8f33ac4243d44f526", package = "seatloom-sdk" }
+seatloom-protocol = { git = "https://github.com/tsic404/seatloom", rev = "851e6d7fe00cc1acb37c96b8f33ac4243d44f526", package = "seatloom-protocol" }
+nix = { version = "0.29", features = ["fs", "net", "poll", "socket", "user"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+thiserror = "2"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["client", "server"] }
+wayland-server = "0.31"
