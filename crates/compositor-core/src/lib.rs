@@ -8,13 +8,14 @@
 
 mod geometry;
 mod model;
+pub mod peer;
 mod region;
 mod source;
 
 pub use geometry::{Point, Rect, Size, Transform};
 pub use model::{
     BufferInfo, ClientId, ClientSnapshot, EndpointGeneration, Frame, ModelError, SessionModel,
-    SurfaceId, SurfaceSnapshot, WindowId, WindowSnapshot,
+    SurfaceId, SurfaceSnapshot, WindowId, WindowSnapshot, WmClass,
 };
 pub use region::Region;
 pub use source::{FrameSources, SourceImage, SourcePixels};

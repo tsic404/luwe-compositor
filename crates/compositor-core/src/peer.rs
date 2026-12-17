@@ -1,4 +1,4 @@
-//! Peer attribution for the native Wayland endpoint.
+//! Peer attribution shared by the native Wayland and X11 endpoints.
 //!
 //! The listening path alone says nothing about which login launched a peer.
 //! Admission first requires the peer to be in the login authority's session
@@ -168,5 +168,5 @@ fn find_value<'a>(environ: &'a [u8], key: &'static str) -> Result<Option<&'a [u8
 }
 
 #[cfg(test)]
-#[path = "admission_tests.rs"]
+#[path = "peer_tests.rs"]
 mod tests;

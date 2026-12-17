@@ -59,11 +59,20 @@ pub struct WindowSnapshot {
     pub parent: Option<WindowId>,
     pub app_id: Option<String>,
     pub title: Option<String>,
+    pub wm_class: Option<WmClass>,
     pub geometry: Rect,
     pub mapped: bool,
     pub configured: bool,
     pub keyboard_focus: bool,
     pub pointer_focus: bool,
+}
+
+/// ICCCM `WM_CLASS` pair. It is a matching hint only, never an authorization
+/// root: a client chooses both strings itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WmClass {
+    pub instance: String,
+    pub class: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +121,8 @@ pub enum ModelError {
     ParentCycle(WindowId),
     #[error("window {0:?} is not mapped")]
     WindowNotMapped(WindowId),
+    #[error("window {0:?} appears more than once in the requested stacking order")]
+    DuplicateStackWindow(WindowId),
     #[error("buffer scale must be at least 1")]
     InvalidScale,
 }
@@ -169,6 +180,7 @@ struct WindowState {
     title: Option<String>,
     geometry: Rect,
     origin_placed: bool,
+    wm_class: Option<WmClass>,
     mapped: bool,
     configured: bool,
 }
@@ -544,6 +556,7 @@ impl SessionModel {
                 children: Vec::new(),
                 app_id: app_id.map(|value| truncate(value, MAX_APP_ID_LEN)),
                 title: None,
+                wm_class: None,
                 geometry: Rect::default(),
                 origin_placed: false,
                 mapped: false,
@@ -647,6 +660,23 @@ impl SessionModel {
         Ok(())
     }
 
+    /// Record a window's ICCCM `WM_CLASS` hint.
+    pub fn set_window_wm_class(
+        &mut self,
+        window: WindowId,
+        wm_class: Option<WmClass>,
+    ) -> Result<(), ModelError> {
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(ModelError::UnknownWindow(window))?;
+        state.wm_class = wm_class.map(|value| WmClass {
+            instance: truncate(value.instance, MAX_APP_ID_LEN),
+            class: truncate(value.class, MAX_APP_ID_LEN),
+        });
+        Ok(())
+    }
+
     /// Record the client's acknowledgement of the current configure sequence.
     pub fn ack_window_configure(&mut self, window: WindowId) -> Result<(), ModelError> {
         let state = self
@@ -671,6 +701,74 @@ impl SessionModel {
         Ok(())
     }
 
+    /// Map a window with the geometry its source protocol reported.
+    ///
+    /// This entry carries no buffer metadata: the X11 adapter supplies the
+    /// geometry directly and its pixels arrive through its own frame source.
+    pub fn map_window(&mut self, window: WindowId, geometry: Rect) -> Result<(), ModelError> {
+        if !self.windows.contains_key(&window) {
+            return Err(ModelError::UnknownWindow(window));
+        }
+        let state = self.windows.get_mut(&window).expect("window exists");
+        state.geometry = geometry;
+        state.origin_placed = true;
+        state.configured = true;
+        let was_mapped = state.mapped;
+        state.mapped = true;
+        if !was_mapped && !self.stack.contains(&window) {
+            self.stack.push(window);
+        }
+        if self.keyboard_focus.is_none() {
+            self.keyboard_focus = Some(window);
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Apply a source-reported geometry change to an existing window.
+    pub fn configure_window(&mut self, window: WindowId, geometry: Rect) -> Result<(), ModelError> {
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(ModelError::UnknownWindow(window))?;
+        state.geometry = geometry;
+        state.origin_placed = true;
+        self.touch();
+        Ok(())
+    }
+
+    /// Remove a window from presentation and input routing while keeping its
+    /// identity, as an unmap does.
+    pub fn unmap_window(&mut self, window: WindowId) -> Result<(), ModelError> {
+        let state = self
+            .windows
+            .get_mut(&window)
+            .ok_or(ModelError::UnknownWindow(window))?;
+        if state.mapped {
+            state.mapped = false;
+            self.remove_from_stack(window);
+            if self.keyboard_focus == Some(window) {
+                self.keyboard_focus = self.stack.last().copied();
+            }
+            if self.pointer_focus == Some(window) {
+                self.pointer_focus = None;
+            }
+            self.touch();
+        }
+        Ok(())
+    }
+
+    /// Advance a surface's committed revision without Wayland buffer fields.
+    pub fn bump_surface_revision(&mut self, surface: SurfaceId) -> Result<u64, ModelError> {
+        let state = self
+            .surfaces
+            .get_mut(&surface)
+            .ok_or(ModelError::UnknownSurface(surface))?;
+        state.revision += 1;
+        self.commits += 1;
+        Ok(state.revision)
+    }
+
     pub fn raise_window(&mut self, window: WindowId) -> Result<(), ModelError> {
         let state = self
             .windows
@@ -681,6 +779,46 @@ impl SessionModel {
         }
         self.remove_from_stack(window);
         self.stack.push(window);
+        self.touch();
+        Ok(())
+    }
+
+    /// Reorder the mapped windows named in `bottom_to_top` without moving the
+    /// other mapped windows. A source protocol that owns its own sibling order
+    /// (X11 stacking) uses this to keep the domain stack and its input target
+    /// on one decision.
+    pub fn reorder_windows(&mut self, bottom_to_top: &[WindowId]) -> Result<(), ModelError> {
+        let mut seen = HashSet::new();
+        for window in bottom_to_top {
+            if !seen.insert(*window) {
+                return Err(ModelError::DuplicateStackWindow(*window));
+            }
+            if !self.windows.get(window).is_some_and(|state| state.mapped) {
+                return Err(ModelError::WindowNotMapped(*window));
+            }
+        }
+        let slots: Vec<usize> = self
+            .stack
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| seen.contains(window))
+            .map(|(index, _)| index)
+            .collect();
+        if slots.len() != bottom_to_top.len() {
+            let missing = bottom_to_top
+                .iter()
+                .find(|window| !self.stack.contains(window))
+                .copied();
+            return Err(ModelError::WindowNotMapped(
+                missing.unwrap_or(bottom_to_top[0]),
+            ));
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        for (slot, window) in slots.into_iter().zip(bottom_to_top) {
+            self.stack[slot] = *window;
+        }
         self.touch();
         Ok(())
     }
@@ -865,6 +1003,7 @@ impl SessionModel {
             surface: state.surface,
             parent: state.parent,
             app_id: state.app_id.clone(),
+            wm_class: state.wm_class.clone(),
             title: state.title.clone(),
             geometry: state.geometry,
             mapped: state.mapped,

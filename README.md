@@ -29,8 +29,14 @@ Focus model.
 Stage 2 is implemented: complete Domain frame assembly from the window tree,
 admission of the announced Buffer tier, registration and submission through
 `seatloom-sdk`, and ordered settlement of `ACCEPTED` / `PRESENTED` /
-`DISCARDED` / `BUFFER_REUSABLE`. X11 sources, render backends and window
-effects are later stages and are not part of this crate yet.
+`DISCARDED` / `BUFFER_REUSABLE`.
+
+Stage 3 is implemented: a per-login X11 endpoint hosted through the
+`libxserver` C ABI major 2, with one private X socket and `XAUTHORITY`,
+XWM-mediated window policy, ICCCM title/`WM_CLASS`/lifecycle facts projected
+into the same `SessionModel`, and source-profile discovery that advertises
+only the verified X11 core tier. Render backends and window effects are later
+stages and are not part of this crate yet.
 
 ### Workspace
 
@@ -39,6 +45,7 @@ effects are later stages and are not part of this crate yet.
 | `crates/compositor-core` | `SessionModel`: window, surface, frame, focus and hit-test facts for one domain |
 | `crates/compositor-output` | Domain output: frame assembly, tier admission, two-frame queue, buffer reuse and receipt settlement |
 | `crates/compositor-wayland` | Wayland listening endpoint, per-connection admission and protocol-to-model adapter |
+| `crates/compositor-x11` | X11 source endpoint: private socket/authority, libxserver ABI v2 host, XWM wire facts and X11 pixel capture |
 | `crates/luwe-compositor` | Process entry: startup environment, Seatloom connection, readiness file, event loop, input routing and output service |
 
 `seatloom-sdk` and `seatloom-protocol` are pinned to
@@ -89,10 +96,18 @@ stdin channel.
 | `LUWE_COMPOSITOR_LOGIN_SESSION` | Canonical logind session-scope name of this login (`session-<N>.scope`, for example `session-7.scope`), supplied by the session supervisor |
 | `LUWE_COMPOSITOR_READY_FILE` | Absolute path where the readiness report is published |
 
-All five variables are required, paths must be absolute, and unrelated
+The five variables above are required, paths must be absolute, and unrelated
 variables are ignored. A missing or malformed value exits with status 2 and
 starts nothing. `LUWE_COMPOSITOR_LOGIN_SESSION` is the trusted binding to the
 kernel login session described under "Wayland endpoint".
+
+X11 is enabled only when the supervisor also supplies both variables below;
+setting just one is refused:
+
+| Variable | Meaning |
+| --- | --- |
+| `LUWE_COMPOSITOR_X11_DISPLAY` | Decimal X display number (`0..=65535`) for this login; the socket is `/tmp/.X11-unix/X<display>` and the reported `DISPLAY` is `:<display>` |
+| `LUWE_COMPOSITOR_XAUTHORITY` | Absolute path of this login's private `XAUTHORITY` file, written with mode `0600` |
 
 Every application launched for this login must also carry two variables in
 its launch environment; the session copies them from the readiness report
@@ -136,7 +151,10 @@ Actual startup order:
    endpoint's globals. The socket path belongs to this login only.
 3. Complete `seatloom_sdk::Client::connect` against
    `LUWE_COMPOSITOR_SEATLOOM_ENDPOINT` with that credential.
-4. Atomically publish `LUWE_COMPOSITOR_READY_FILE` with mode `0600`:
+4. Start the X11 source when configured: create the `libxserver` ABI v2
+   instance, establish the XWM role, bind `/tmp/.X11-unix/X<display>` and
+   write `LUWE_COMPOSITOR_XAUTHORITY`.
+5. Atomically publish `LUWE_COMPOSITOR_READY_FILE` with mode `0600`:
 
 ```json
 {
@@ -148,23 +166,37 @@ Actual startup order:
   "seatloom_version_minor": 2,
   "producer_id": 11,
   "domain_id": 3,
-  "seat_id": 2
+  "seat_id": 2,
+  "x11": {
+    "display": ":7",
+    "socket": "/tmp/.X11-unix/X7",
+    "xauthority": "/run/user/1000/Xauthority",
+    "source_profile": {
+      "profiles": ["core_modern", "xwm_icccm_ewmh"],
+      "capabilities": [
+        {"id": "x11.core", "available": true},
+        {"id": "x11.transparent_windows", "available": false,
+         "reason": "profile_render_argb_unverified"}
+      ]
+    }
+  }
 }
 ```
 
-The readiness file is absent while either listening or producer activation is
-still pending. The Wayland address is already bound and connectable during
-that window, but no admission happens until the event loop starts after
-readiness. A failed bind or rejected producer handshake removes the socket and
-leaves no readiness file.
+The readiness file is absent while either endpoint binding, producer
+activation or X11 startup is still pending. The Wayland and X11 addresses are
+already bound and connectable during that window, but no admission happens
+until the event loop starts after readiness. A failed bind or rejected
+producer handshake removes the sockets and leaves no readiness file.
 
 When the SDK delivers `EventKind::Revoked`, the process closes this endpoint
-generation: it removes the socket path and readiness file, refuses every new
-connection, drops connected clients together with their windows and input
-routes, and exits. On `SIGTERM`/`SIGINT` it removes its readiness file, closes
-the producer connection, unlinks its socket and exits 0. It never signals the
-supervisor or `seatloomd`. The session must still re-read the report and
-process generation instead of trusting a path alone.
+generation: it removes the Wayland and X11 sockets, the authority file and
+readiness file, refuses every new connection, drops connected clients together
+with their windows and input routes, and exits. On `SIGTERM`/`SIGINT` it
+removes its readiness file, closes the producer connection, unlinks its
+sockets and exits 0. It never signals the supervisor or `seatloomd`. The
+session must still re-read the report and process generation instead of
+trusting a path alone.
 
 ## Wayland endpoint
 
@@ -227,6 +259,68 @@ Provisional placement: new windows are assigned cascade slots so hit testing
 between multiple windows is observable. Layout and full focus policy belong to
 the M-2 stage; `SessionModel::place_window` is the primitive that stage will
 drive.
+
+## X11 endpoint
+
+When `LUWE_COMPOSITOR_X11_DISPLAY` and `LUWE_COMPOSITOR_XAUTHORITY` are set,
+`crates/compositor-x11` hosts one `libxserver` ABI major 2 instance for this
+login and publishes it in the readiness report. The shared library is loaded
+dynamically (`libxserver.so`); it is not a Cargo build dependency.
+
+- **Private endpoint and authority.** The socket is
+  `/tmp/.X11-unix/X<display>` with mode `0600`; the `XAUTHORITY` file is
+  written atomically with mode `0600` and contains one `FamilyLocal`
+  `MIT-MAGIC-COOKIE-1` entry for the display and a fresh 16-byte cookie. The
+  same cookie is configured in the instance. Removing the socket or authority
+  on shutdown is inode-checked, so a replacement path is not deleted.
+- **Admission.** Every accepted X11 connection is checked with the same
+  peer-credential, logind session-scope, login-generation and
+  endpoint-generation rules as the Wayland endpoint before its descriptor is
+  adopted into the instance. The library additionally verifies the X11 setup
+  cookie. A restarted compositor has a new endpoint generation and cookie, so
+  an old peer cannot map onto the new instance.
+- **Profiles and XWM.** The instance enables `core_modern` and
+  `xwm_icccm_ewmh`. The compositor's own authenticated XWM-role connection
+  takes `WM_S0` and root `SubstructureRedirect`, receives the ABI v2 policy
+  requests (`map`, `configure`, EWMH state, activate), resolves them with the
+  request/window/instance generations, and sends ICCCM `WM_DELETE_WINDOW` only
+  when the client declared it in `WM_PROTOCOLS`. Rejecting a request never
+  force-destroys a window.
+- **Unified facts.** Every X11 root child is a `WindowId` in the same
+  `SessionModel` as Wayland windows: geometry and stacking from
+  `SURFACE_UPSERT`, map/hide/destroy lifecycle, title from `_NET_WM_NAME` or
+  `WM_NAME`, and `WM_CLASS` as a matching hint (`WindowSnapshot::wm_class`).
+  `WM_CLASS` and title are never used as authorization. Reusing an XID in a
+  new window generation destroys the old generation's window, source and
+  pixels before the new one is mapped; a late destroy or close for the old
+  generation is ignored. X sibling stacking from `SURFACE_UPSERT` is applied
+  to the same model stack rendering and hit testing read, and ICCCM
+  transient-for stays a hint rather than parentage whose destroy cascades.
+- **Focus and input.** The X seat is activated once for the endpoint.
+  Pointer motion/buttons are injected only while the domain hit is an X11
+  window; leaving X11 sends a motion outside the root so the X window receives
+  its leave. Key transitions are injected only while the domain keyboard
+  focus is an X11 window, and `SetInputFocus` follows the domain focus. The
+  domain's X11 adapter settles ABI events before Seatloom input is routed so
+  a restack and the input it precedes share one tree. Injections rejected by
+  a full seat queue stay pending in order and are retried; a release for a
+  button or key X already received still reaches X after the domain moves to
+  Wayland.
+- **Source profile.** Capability discovery advertises `x11.core` and reports
+  `x11.transparent_windows` as unavailable with
+  `profile_render_argb_unverified`; DRI3, GLX and other unverified tiers are
+  not announced, and `_NET_WM_CM_S0` is not claimed. No Xwayland is used and
+  no DRM/KMS device is opened.
+- **Pixels until the render backend stage.** The ABI v2 revision used here has
+  no CPU frame lease, so the adapter reads each mapped X window's current
+  pixels through the XWM connection's bounded `GetImage` request (ZPixmap,
+  BGRX) and republishes them as the surface's `FrameSources` image. Captures
+  fit the real reply header and XWM output queue budget, read only the
+  window's visible X-root intersection, and record that valid region with the
+  source. A failed capture, a window fully outside the X root, or output that
+  would show pixels outside the valid region refuses the Domain frame instead
+  of painting a stand-in or an older capture. The root extent is provisionally
+  1920×1080 until the layout stage owns the workspace.
 
 ## Domain output
 
@@ -314,6 +408,9 @@ its committed revision in stacking order (opaque ARGB/XRGB copy or alpha
 blend) over the background. A mapped window whose pixels were not captured, or
 whose surface is scaled or rotated, refuses the frame
 (`frame_compose_rejected`); it is never replaced by a colour rectangle.
+X11 surfaces come from the same `FrameSources` lookup; until the render
+backend stage consumes buffer leases they are the adapter's bounded `GetImage`
+captures.
 
 Declared limits of this path: single-plane linear ARGB8888/XRGB8888 storage
 only, no GPU/EGL/Vulkan target, and the acquire fence is a ready protocol-level
@@ -327,13 +424,14 @@ Design anchor: `tsic/lume-design@12f78c2d259b07933aaa653c95045e824461e465`.
 
 | Design item | Implementation | Tests |
 | --- | --- | --- |
-| M-1 (Wayland sources) | `compositor-wayland::endpoint::{Endpoint, EndpointConfig}` and `compositor-wayland::admission::verify_peer`; `compositor-wayland::protocols::EndpointState` | `crates/compositor-wayland/src/endpoint_tests.rs`: `two_mapped_windows_are_one_domain_fact_with_switchable_focus`, `second_endpoint_does_not_admit_this_domain`, `restarted_endpoint_does_not_reuse_window_identities`, `stale_socket_path_admits_no_client`, `invalid_configure_ack_does_not_map_window`, `absent_configure_ack_keeps_window_unmapped`, `protocol_lifecycle_requests_are_handled`, `forged_current_generations_from_another_login_are_refused`; `crates/compositor-wayland/src/admission_tests.rs`; `crates/luwe-compositor/src/app_tests.rs`: `weston_client_window_enters_the_domain_model_and_cleans_up`, `weston_client_with_stale_generation_is_refused` |
+| M-1 (Wayland and X11 sources) | `compositor-wayland::endpoint::{Endpoint, EndpointConfig}`; `compositor-core::peer::verify_peer`; `compositor-wayland::protocols::EndpointState`; `compositor-x11::X11Adapter`; `compositor-x11::XwmClient` | `crates/compositor-wayland/src/endpoint_tests.rs`: `two_mapped_windows_are_one_domain_fact_with_switchable_focus`, `second_endpoint_does_not_admit_this_domain`, `restarted_endpoint_does_not_reuse_window_identities`, `stale_socket_path_admits_no_client`, `invalid_configure_ack_does_not_map_window`, `absent_configure_ack_keeps_window_unmapped`, `protocol_lifecycle_requests_are_handled`, `forged_current_generations_from_another_login_are_refused`; `crates/compositor-core/src/peer_tests.rs`; `crates/compositor-x11/src/adapter_tests.rs`: `surface_upsert_projects_geometry_title_and_class`, `reusing_an_xid_in_a_new_generation_does_not_map_the_old_window`, `hide_keeps_the_identity_and_destroy_removes_it`; `crates/compositor-x11/src/xwm_tests.rs`: `xwm_setup_reads_properties_closes_and_captures_through_the_wire`; `crates/luwe-compositor/src/app_tests.rs`: `weston_client_window_enters_the_domain_model_and_cleans_up`
 | M-2 (focus/hit basis) | `compositor-core::SessionModel` (`create_window`, `commit_surface`, `hit_test`, `pointer_motion`, `pointer_button`, `set_keyboard_focus`, `end_client`, `clear`) | `crates/compositor-core/src/model_tests.rs`: `hit_test_selects_topmost_window_at_point`, `pointer_motion_switches_pointer_focus_between_windows`, `pointer_press_focuses_and_raises_hit_window`, `click_through_subtracted_input_hole_reaches_lower_window`, `client_disconnect_removes_windows_focus_and_input_routing` |
-| C-1 (per-login endpoint and admission) | `Endpoint::bind` / `Endpoint::admit` / `Endpoint::identity_is_current`; `admission::verify_peer` (peer uid, login generation and endpoint generation from the peer launch environment); `EndpointState::admit`; `Endpoint::shutdown` | `admission_tests.rs`, `second_endpoint_does_not_admit_this_domain`, `restarted_endpoint_does_not_reuse_window_identities`, `stale_socket_path_admits_no_client`, `shutdown_clears_clients_and_closes_admission`, `producer_revocation_closes_admission_and_invalidates_readiness` |
+| C-1 (per-login endpoint and admission) | `Endpoint::bind` / `Endpoint::admit` / `Endpoint::identity_is_current`; `compositor-core::peer::verify_peer`; `EndpointState::admit`; `Endpoint::shutdown`; `X11Adapter::admit`; `X11Adapter::shutdown`; `xauthority::write_authority` | `peer_tests.rs`, `second_endpoint_does_not_admit_this_domain`, `restarted_endpoint_does_not_reuse_window_identities`, `stale_socket_path_admits_no_client`, `shutdown_clears_clients_and_closes_admission`, `producer_revocation_closes_admission_and_invalidates_readiness`; `adapter_tests.rs`: `admission_is_decided_at_the_listener_for_each_peer_generation`, `shutdown_removes_the_owned_socket_and_authority`; `xauthority_tests.rs`; `tests/real_library.rs::real_library_maps_x11_window_facts_and_pixels` |
 | C-2 (single domain window authority) | `SessionModel` snapshots; `EndpointState::sync_focus`, `pointer_motion`, `pointer_button`; configure serial binding in the xdg-surface adapter | `two_mapped_windows_are_one_domain_fact_with_switchable_focus`, `snapshots_report_same_domain_window_facts`, `geometry_and_input_region_facts_are_reported_from_the_model`, `invalid_configure_ack_does_not_map_window`, `absent_configure_ack_keeps_window_unmapped` |
 | C-5 (process life cycle, bounded startup, readiness) | `startup::StartupEnv`, `startup::read_credential`, `startup::write_ready`, `app::App::start`, `app::App::step`, `app::App::run` | `crates/luwe-compositor/src/startup_tests.rs`; `readiness_follows_listening_endpoint_and_producer_connection`, `rejected_producer_leaves_no_readiness_and_no_socket`, `producer_revocation_closes_admission_and_invalidates_readiness` |
 | C-90 (producer admission) | `app::App::start` uses `seatloom_sdk::Client::connect` with the session credential; revocation consumes `EventKind::Revoked`; no self-issued endpoint, path or uid permission | `readiness_follows_listening_endpoint_and_producer_connection`, `rejected_producer_leaves_no_readiness_and_no_socket`, `producer_revocation_closes_admission_and_invalidates_readiness` |
 | AC-1 / AC-2 (stage-1 slice) | endpoint isolation, generation-scoped identities, same-uid wrong-login rejection, single model and focus/hit routing | the endpoint, admission and startup tests above |
+| AC-1 / AC-2 (stage-3 X11 slice, including reviewer repairs) | `compositor-x11::X11Adapter` maps X11 windows, title/`WM_CLASS`, policy requests, focus/input, stacking, bounded/valid capture and XID generations into the shared `SessionModel`; `app::App` assembles both sources and routes Seatloom input; `capabilities::SourceProfile` reports only verified X11 core | `adapter_tests.rs`: `surface_upsert_projects_geometry_title_and_class`, `map_and_configure_requests_are_resolved_with_the_request_identity`, `close_requests_route_icccm_delete_only_when_declared`, `reusing_an_xid_in_a_new_generation_does_not_map_the_old_window`, `pointer_and_key_input_follow_the_domain_hit_and_focus`, `admission_is_decided_at_the_listener_for_each_peer_generation`, `a_window_outside_the_x_root_drops_its_source_until_visible_again`, `input_queue_limit_keeps_every_key_transition_in_order`, `releases_for_injected_presses_still_reach_x_after_switching_to_wayland`, `replacement_generation_drops_the_stale_close_and_old_pixels`, `rejected_resolution_has_no_side_effects`, `x_stacking_drives_the_domain_stack_and_hit_test`, `transient_for_does_not_give_the_parent_ownership`, `wayland_and_x11_windows_share_one_model_with_independent_lifetimes`, `equal_pixel_bytes_with_a_new_shape_bump_the_revision`; `xwm_tests.rs`: `capture_budget_counts_the_reply_header_and_keeps_the_connection`; `app_tests.rs`: `production_domain_sources_include_x11_and_wayland_pixels`, `seatloom_input_queue_boundary_and_source_switch_keep_transitions`; `capabilities_tests.rs`; `raster_tests.rs::a_source_that_only_covers_part_of_the_visible_window_refuses_the_frame`; `tests/real_library.rs` (including `restack_and_input_in_one_round_keep_model_pixels_and_receiver_aligned`) |
 | M-3 / C-3 (direct Domain submission, Buffer compatibility entry) | `compositor_output::frame::plan_frame`, `compositor_output::output::{OutputState, OutputSet}`, `compositor_output::Producer`, `app::App::service_outputs`, `app::App::submit_domain_frame` | `crates/compositor-output/src/frame_tests.rs`; `crates/compositor-output/src/output_tests.rs`: `known_source_pixels_map_into_the_submitted_storage`, `storage_is_not_reusable_until_the_completing_receipt`, `a_newer_frame_replaces_the_pending_candidate_and_returns_its_storage`; `crates/luwe-compositor/src/session_tests.rs`: `a_domain_frame_settles_in_protocol_order_and_is_not_reused_early` |
 | C-3 / C-101–C-106 (tier admission; no unproven tier) | `compositor_output::tier::{Announced, SubmissionTier, TierRefusal}`; `OutputTarget::select` checks the negotiated Buffer tier | `crates/compositor-output/src/tier_tests.rs`: `buffer_is_the_only_usable_mode`, `candidate_modes_fall_back_to_buffer_and_are_refused_when_required`, `an_announced_candidate_mode_is_still_not_representable`, `hardware_paths_without_evidence_are_refused_with_stable_reasons`; `output_tests.rs`: `an_output_without_the_buffer_tier_is_refused_with_a_stable_reason` |
 | C-12 (protocol receipts are not physical presentation; generation-bound results) | `compositor_output::ledger::{ReceiptLedger, Settlement, ReceiptError}`; `OutputState::observe`; `DIAGNOSTIC_CODES` | `crates/compositor-output/src/ledger_tests.rs`: `a_frame_settles_only_after_its_last_reader_ticket`, `a_receipt_from_an_earlier_generation_only_settles_its_own_tickets`, `a_quarantined_ticket_never_makes_storage_reusable`; `output_tests.rs`: `a_receipt_from_another_generation_does_not_touch_this_one`, `diagnostics_never_claim_a_device_or_physical_commit` |
@@ -346,7 +444,10 @@ Design anchor: `tsic/lume-design@12f78c2d259b07933aaa653c95045e824461e465`.
 
 ## Explicitly out of scope for this stage
 
-- X11 source adaptation and `libxserver` hosting.
+- X04 transparent X11 windows (`render_argb`) and unverified DRI3/GLX tiers;
+  their absence is reported by source capability discovery.
+- Workspace layout and cross-protocol stacking policy beyond provisional
+  cascade placement; the root extent is provisionally 1920×1080.
 - Render backends (window pixel composition, sync-file acquire fences) and
   window effects; the current frame content is the declared stand-in above.
 - Scene / Render Graph / restricted Shader submission and `sl_effect_register`;
@@ -362,6 +463,10 @@ Design anchor: `tsic/lume-design@12f78c2d259b07933aaa653c95045e824461e465`.
   covers the producer handshake, output/capability discovery, buffer
   registration, frame submission and ordered receipts, and `weston-simple-shm`
   covers a real libwayland client when installed.
+- The real `libxserver.so` integration test is opt-in through
+  `LUWE_LIBXSERVER_PATH`; CI without an installed library skips it. The unit
+  suite covers the XWM wire path against a fake X server and the adapter
+  against a fake host.
 - GPU render targets, DMA-BUF import and sync-file acquire fences are not
   exercised; only the declared CPU Buffer stand-in is submitted.
 - No CI job opens DRM/KMS, selects physical output paths or checks physical

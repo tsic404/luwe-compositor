@@ -11,10 +11,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use compositor_core::{BufferInfo, Point, WindowId};
+use compositor_core::{BufferInfo, FrameSources, Point, WindowId};
 use compositor_wayland::protocols::EndpointState;
 use nix::sys::socket::{
     accept, bind, listen, recvmsg, sendmsg, socket, AddressFamily, Backlog, MsgFlags, SockFlag,
@@ -665,4 +666,747 @@ fn weston_client_with_stale_generation_is_refused() {
     app.shutdown_flag().store(true, Ordering::SeqCst);
     drop(app);
     fake.server.join().expect("fake seatloom exits");
+}
+
+#[test]
+fn seat_codes_convert_to_x11_values() {
+    assert_eq!(super::x_button(0x110), Some(1));
+    assert_eq!(super::x_button(0x111), Some(3));
+    assert_eq!(super::x_button(0x112), Some(2));
+    assert_eq!(super::x_button(0x115), None);
+    assert_eq!(super::x_keycode(30), Some(38));
+    assert_eq!(super::x_keycode(0), None);
+    assert_eq!(super::x_keycode(300), None);
+}
+
+#[test]
+fn relative_motion_accumulates_on_the_domain_pointer() {
+    let point = super::seat_motion_relative(Point::new(10, 20), 12, -4);
+    assert_eq!(point, Point::new(22, 16));
+    let point = super::seat_motion_relative(point, -5, 9);
+    assert_eq!(point, Point::new(17, 25));
+}
+
+struct FixedSource {
+    surface: compositor_core::SurfaceId,
+    revision: u64,
+    bytes: Vec<u8>,
+}
+
+impl compositor_core::FrameSources for FixedSource {
+    fn source(
+        &self,
+        surface: compositor_core::SurfaceId,
+        revision: u64,
+    ) -> Option<compositor_core::SourcePixels<'_>> {
+        if surface != self.surface || revision != self.revision {
+            return None;
+        }
+        Some(compositor_core::SourcePixels {
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: 1,
+            valid: compositor_core::Rect::new(0, 0, 1, 1),
+            bytes: &self.bytes,
+        })
+    }
+}
+
+#[test]
+fn domain_sources_resolve_each_surface_from_its_own_adapter() {
+    let mut model = compositor_core::SessionModel::new(1);
+    let client = model.begin_client(1, 1000);
+    let wayland_surface = model.create_surface(client).expect("surface");
+    let x11_surface = model.create_surface(client).expect("surface");
+    let wayland = FixedSource {
+        surface: wayland_surface,
+        revision: 1,
+        bytes: vec![1, 2, 3, 4],
+    };
+    let x11 = FixedSource {
+        surface: x11_surface,
+        revision: 1,
+        bytes: vec![5, 6, 7, 8],
+    };
+
+    let sources = super::DomainSources {
+        wayland: &wayland,
+        x11: Some(&x11),
+    };
+    assert_eq!(
+        sources.source(wayland_surface, 1).expect("wayland").bytes,
+        &[1, 2, 3, 4]
+    );
+    assert_eq!(
+        sources.source(x11_surface, 1).expect("x11").bytes,
+        &[5, 6, 7, 8]
+    );
+    assert!(sources.source(wayland_surface, 2).is_none());
+    assert!(sources.source(x11_surface, 2).is_none());
+
+    let without_x11 = super::DomainSources {
+        wayland: &wayland,
+        x11: None,
+    };
+    assert!(without_x11.source(x11_surface, 1).is_none());
+}
+
+#[derive(Default)]
+struct FakeXBackendState {
+    events: std::collections::VecDeque<compositor_x11::backend::BackendEvent>,
+    resolved: Vec<compositor_x11::backend::WindowResolution>,
+    queue: Vec<compositor_x11::backend::InjectInput>,
+    delivered: Vec<compositor_x11::backend::InjectInput>,
+    capacity: Option<usize>,
+}
+
+struct FakeXBackend(Arc<std::sync::Mutex<FakeXBackendState>>);
+
+impl compositor_x11::XServerBackend for FakeXBackend {
+    fn adopt_stream(
+        &mut self,
+        _stream: UnixStream,
+        _role: u32,
+    ) -> Result<(), compositor_x11::X11Error> {
+        Ok(())
+    }
+
+    fn dispatch(&mut self, budget: u32) -> u32 {
+        let mut state = self.0.lock().unwrap();
+        let take = (budget as usize).min(state.queue.len());
+        let taken: Vec<compositor_x11::backend::InjectInput> = state.queue.drain(..take).collect();
+        state.delivered.extend(taken);
+        0
+    }
+
+    fn next_event(
+        &mut self,
+    ) -> Result<Option<compositor_x11::backend::BackendEvent>, compositor_x11::X11Error> {
+        Ok(self.0.lock().unwrap().events.pop_front())
+    }
+
+    fn resolve_window(&mut self, result: &compositor_x11::backend::WindowResolution) -> u32 {
+        self.0.lock().unwrap().resolved.push(result.clone());
+        0
+    }
+
+    fn inject(&mut self, input: compositor_x11::backend::InjectInput) -> u32 {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .capacity
+            .is_some_and(|capacity| state.queue.len() >= capacity)
+        {
+            return compositor_x11::backend::INJECT_LIMIT;
+        }
+        state.queue.push(input);
+        0
+    }
+
+    fn shutdown(&mut self) {}
+}
+
+#[derive(Default)]
+struct FakeXFactsState {
+    properties: std::collections::HashMap<u32, compositor_x11::WindowProperties>,
+    pixels: std::collections::HashMap<u32, (u32, Vec<u8>)>,
+}
+
+struct FakeXFacts(Arc<std::sync::Mutex<FakeXFactsState>>);
+
+impl compositor_x11::WindowFacts for FakeXFacts {
+    fn properties(
+        &mut self,
+        _backend: &mut dyn compositor_x11::XServerBackend,
+        xid: u32,
+    ) -> compositor_x11::WindowProperties {
+        self.0
+            .lock()
+            .unwrap()
+            .properties
+            .get(&xid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn request_close(
+        &mut self,
+        _backend: &mut dyn compositor_x11::XServerBackend,
+        _xid: u32,
+        declarations: bool,
+    ) -> bool {
+        declarations
+    }
+
+    fn focus(
+        &mut self,
+        _backend: &mut dyn compositor_x11::XServerBackend,
+        _target: Option<(u32, u64)>,
+    ) {
+    }
+
+    fn send_button_release(
+        &mut self,
+        backend: &mut dyn compositor_x11::XServerBackend,
+        _xid: u32,
+        button: u32,
+        root: compositor_core::Point,
+        _local: compositor_core::Point,
+    ) {
+        let _ = backend.inject(compositor_x11::backend::InjectInput::Button {
+            x: root.x,
+            y: root.y,
+            button,
+            pressed: false,
+        });
+    }
+
+    fn send_key_release(
+        &mut self,
+        backend: &mut dyn compositor_x11::XServerBackend,
+        _xid: u32,
+        keycode: u32,
+        point: compositor_core::Point,
+    ) {
+        let _ = backend.inject(compositor_x11::backend::InjectInput::Key {
+            x: point.x,
+            y: point.y,
+            keycode,
+            pressed: false,
+        });
+    }
+
+    fn capture(
+        &mut self,
+        _backend: &mut dyn compositor_x11::XServerBackend,
+        xid: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        let state = self.0.lock().unwrap();
+        let (window_width, data) = state.pixels.get(&xid)?.clone();
+        let window_height = data.len() as u32 / (window_width * 4);
+        if x < 0 || y < 0 || x as u32 + width > window_width || y as u32 + height > window_height {
+            return None;
+        }
+        let source_stride = window_width as usize * 4;
+        let row_bytes = width as usize * 4;
+        let mut block = vec![0u8; row_bytes * height as usize];
+        for row in 0..height as usize {
+            let source = (y as usize + row) * source_stride + x as usize * 4;
+            block[row * row_bytes..(row + 1) * row_bytes]
+                .copy_from_slice(&data[source..source + row_bytes]);
+        }
+        Some(block)
+    }
+}
+
+fn startup_env_with_x11(
+    seatloom: &Path,
+    socket: &Path,
+    ready: &Path,
+    display: u32,
+    authority: &Path,
+) -> StartupEnv {
+    StartupEnv::from_pairs([
+        (
+            ENV_SEATLOOM_ENDPOINT.to_string(),
+            seatloom.to_string_lossy().into_owned(),
+        ),
+        (
+            ENV_SOCKET.to_string(),
+            socket.to_string_lossy().into_owned(),
+        ),
+        (
+            ENV_LOGIN_GENERATION.to_string(),
+            LOGIN_GENERATION.to_string(),
+        ),
+        (ENV_LOGIN_SESSION.to_string(), LOGIN_SESSION.to_string()),
+        (
+            ENV_READY_FILE.to_string(),
+            ready.to_string_lossy().into_owned(),
+        ),
+        (
+            crate::startup::ENV_X11_DISPLAY.to_string(),
+            display.to_string(),
+        ),
+        (
+            crate::startup::ENV_X11_AUTHORITY.to_string(),
+            authority.to_string_lossy().into_owned(),
+        ),
+    ])
+    .expect("startup env")
+}
+
+fn x11_surface_upsert(
+    xid: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> compositor_x11::backend::BackendEvent {
+    x11_surface_upsert_stacked(xid, x, y, width, height, 0)
+}
+
+fn x11_surface_upsert_stacked(
+    xid: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    stacking: u32,
+) -> compositor_x11::backend::BackendEvent {
+    compositor_x11::backend::BackendEvent::SurfaceUpsert {
+        instance_generation: 1,
+        surface: u64::from(xid),
+        xid,
+        window_generation: 1,
+        x,
+        y,
+        width,
+        height,
+        stacking,
+        flags: 0,
+        transient: None,
+    }
+}
+
+#[test]
+fn production_domain_sources_include_x11_and_wayland_pixels() {
+    let fake = FakeSeatloom::start(b"session-credential", true);
+    let activation = fake.activation_seen;
+    let release = fake.release_activation;
+    thread::spawn(move || {
+        activation.recv().expect("activation seen");
+        release.send(()).expect("release activation");
+    });
+    let directory = tempfile::tempdir().expect("temp dir");
+    let socket = directory.path().join("wayland-0");
+    let ready = directory.path().join("ready.json");
+    let authority = directory.path().join("Xauthority");
+    let x11_sockets = directory.path().join("x11-sockets");
+    fs::create_dir_all(&x11_sockets).expect("x11 dir");
+    let env = startup_env_with_x11(&fake.socket, &socket, &ready, 77, &authority);
+    let backend = Arc::new(std::sync::Mutex::new(FakeXBackendState::default()));
+    let facts = Arc::new(std::sync::Mutex::new(FakeXFactsState::default()));
+    let xid = 0x44_0000;
+    facts
+        .lock()
+        .unwrap()
+        .pixels
+        .insert(xid, (4, vec![0x40; 4 * 4 * 4]));
+    backend
+        .lock()
+        .unwrap()
+        .events
+        .push_back(x11_surface_upsert(xid, 10, 20, 4, 4));
+    let config = AppConfig {
+        env,
+        credential: b"session-credential".to_vec(),
+        session_uid: nix::unistd::geteuid().as_raw(),
+    };
+    let mut app = App::start_with_x11_components(
+        config,
+        PathBuf::from("/proc"),
+        x11_sockets,
+        Box::new(FakeXBackend(backend.clone())),
+        Box::new(FakeXFacts(facts.clone())),
+    )
+    .expect("compositor starts");
+
+    let wayland = mapped_window(&mut app, Point::new(0, 0), "wayland-source");
+    let wayland_surface = app
+        .state()
+        .model()
+        .surface_of_window(wayland)
+        .expect("wayland surface");
+    let wayland_revision = app
+        .state()
+        .model()
+        .surface(wayland_surface)
+        .expect("surface")
+        .revision;
+    app.state_mut().install_source(
+        wayland_surface,
+        compositor_core::SourceImage {
+            revision: wayland_revision,
+            width: 64,
+            height: 48,
+            stride: 256,
+            format: 1,
+            pixels: vec![0x30u8; 64 * 48 * 4].into(),
+        },
+    );
+
+    assert!(
+        wait_for(
+            &mut app,
+            |state| state.model().windows().iter().any(|window| window.mapped),
+            Duration::from_secs(5)
+        ),
+        "the X11 window did not enter the model"
+    );
+    let x_window = app
+        .state()
+        .model()
+        .windows()
+        .into_iter()
+        .find(|window| window.id != wayland)
+        .expect("x11 window");
+    let x_surface = x_window.surface;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.step(10).expect("app step");
+        let revision = app
+            .state()
+            .model()
+            .surface(x_surface)
+            .map(|surface| surface.revision)
+            .unwrap_or(0);
+        if app
+            .x11()
+            .is_some_and(|x11| x11.source(x_surface, revision).is_some())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the X11 source pixels were not captured"
+        );
+    }
+
+    let x_revision = app
+        .state()
+        .model()
+        .surface(x_surface)
+        .expect("surface")
+        .revision;
+    let sources = super::domain_sources(app.state(), app.x11());
+    assert_eq!(
+        sources
+            .source(wayland_surface, wayland_revision)
+            .expect("wayland source")
+            .bytes[0],
+        0x30
+    );
+    assert_eq!(
+        sources
+            .source(x_surface, x_revision)
+            .expect("x11 source")
+            .bytes[0],
+        0x40
+    );
+
+    backend
+        .lock()
+        .unwrap()
+        .events
+        .push_back(compositor_x11::backend::BackendEvent::SurfaceHide {
+            instance_generation: 1,
+            surface: u64::from(xid),
+            xid,
+            window_generation: 1,
+        });
+    assert!(wait_for(
+        &mut app,
+        |state| !state.model().window(x_window.id).expect("x window").mapped,
+        Duration::from_secs(5)
+    ));
+    let sources = super::domain_sources(app.state(), app.x11());
+    assert!(sources.source(x_surface, x_revision).is_none());
+    assert_eq!(
+        sources
+            .source(wayland_surface, wayland_revision)
+            .expect("wayland source stays independent")
+            .bytes[0],
+        0x30
+    );
+}
+
+#[test]
+fn seatloom_input_queue_boundary_and_source_switch_keep_transitions() {
+    let fake = FakeSeatloom::start(b"session-credential", true);
+    let activation = fake.activation_seen;
+    let release = fake.release_activation;
+    thread::spawn(move || {
+        activation.recv().expect("activation seen");
+        release.send(()).expect("release activation");
+    });
+    let directory = tempfile::tempdir().expect("temp dir");
+    let socket = directory.path().join("wayland-0");
+    let ready = directory.path().join("ready.json");
+    let authority = directory.path().join("Xauthority");
+    let x11_sockets = directory.path().join("x11-sockets");
+    fs::create_dir_all(&x11_sockets).expect("x11 dir");
+    let env = startup_env_with_x11(&fake.socket, &socket, &ready, 78, &authority);
+    let backend = Arc::new(std::sync::Mutex::new(FakeXBackendState::default()));
+    let facts = Arc::new(std::sync::Mutex::new(FakeXFactsState::default()));
+    let xid = 0x54_0000;
+    facts
+        .lock()
+        .unwrap()
+        .pixels
+        .insert(xid, (4, vec![0x10; 4 * 4 * 4]));
+    backend
+        .lock()
+        .unwrap()
+        .events
+        .push_back(x11_surface_upsert(xid, 0, 0, 64, 48));
+    let config = AppConfig {
+        env,
+        credential: b"session-credential".to_vec(),
+        session_uid: nix::unistd::geteuid().as_raw(),
+    };
+    let mut app = App::start_with_x11_components(
+        config,
+        PathBuf::from("/proc"),
+        x11_sockets,
+        Box::new(FakeXBackend(backend.clone())),
+        Box::new(FakeXFacts(facts.clone())),
+    )
+    .expect("compositor starts");
+    assert!(wait_for(
+        &mut app,
+        |state| state.model().windows().iter().any(|window| window.mapped),
+        Duration::from_secs(5)
+    ));
+    backend.lock().unwrap().queue.clear();
+    backend.lock().unwrap().delivered.clear();
+    backend.lock().unwrap().capacity = Some(2);
+
+    let events = fake.events.clone();
+    for (index, code) in [30u32, 31, 32, 33].into_iter().enumerate() {
+        events
+            .send(Message::InputEvent(input_event(
+                index as u64 + 1,
+                InputEventKind::Key,
+                code,
+                true,
+                0,
+                0,
+            )))
+            .expect("event");
+    }
+    assert!(
+        wait_for(
+            &mut app,
+            |_| backend.lock().unwrap().delivered.len() >= 4,
+            Duration::from_secs(5)
+        ),
+        "key transitions were dropped at the queue limit"
+    );
+    let delivered: Vec<(u32, bool)> = backend
+        .lock()
+        .unwrap()
+        .delivered
+        .iter()
+        .filter_map(|input| match input {
+            compositor_x11::backend::InjectInput::Key {
+                keycode, pressed, ..
+            } => Some((*keycode, *pressed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered,
+        vec![(38, true), (39, true), (40, true), (41, true)]
+    );
+
+    let x_window = app
+        .state()
+        .model()
+        .windows()
+        .into_iter()
+        .find(|window| window.mapped)
+        .expect("x11 window")
+        .id;
+    backend.lock().unwrap().delivered.clear();
+    backend.lock().unwrap().capacity = None;
+    events
+        .send(Message::InputEvent(input_event(
+            10,
+            InputEventKind::MotionAbsolute,
+            0,
+            false,
+            13,
+            24,
+        )))
+        .expect("event");
+    events
+        .send(Message::InputEvent(input_event(
+            11,
+            InputEventKind::Button,
+            0x110,
+            true,
+            0,
+            0,
+        )))
+        .expect("event");
+    assert!(wait_for(
+        &mut app,
+        |state| {
+            state.model().pointer_focus() == Some(x_window)
+                && backend.lock().unwrap().delivered.iter().any(|input| {
+                    matches!(
+                        input,
+                        compositor_x11::backend::InjectInput::Button {
+                            x: 13,
+                            y: 24,
+                            button: 1,
+                            pressed: true,
+                        }
+                    )
+                })
+        },
+        Duration::from_secs(5)
+    ));
+    let wayland = mapped_window(&mut app, Point::new(0, 0), "wayland-cover");
+    app.state_mut()
+        .model_mut()
+        .set_keyboard_focus(Some(wayland))
+        .expect("focus");
+    events
+        .send(Message::InputEvent(input_event(
+            12,
+            InputEventKind::MotionAbsolute,
+            0,
+            false,
+            5,
+            5,
+        )))
+        .expect("event");
+    events
+        .send(Message::InputEvent(input_event(
+            13,
+            InputEventKind::Button,
+            0x110,
+            false,
+            0,
+            0,
+        )))
+        .expect("event");
+    assert!(
+        wait_for(
+            &mut app,
+            |state| {
+                state.model().pointer_focus() == Some(wayland)
+                    && backend.lock().unwrap().delivered.iter().any(|input| {
+                        matches!(
+                            input,
+                            compositor_x11::backend::InjectInput::Button {
+                                x: 13,
+                                y: 24,
+                                button: 1,
+                                pressed: false,
+                            }
+                        )
+                    })
+            },
+            Duration::from_secs(5)
+        ),
+        "button release was left in X after switching to Wayland"
+    );
+    let delivered = backend.lock().unwrap().delivered.clone();
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|input| matches!(
+                input,
+                compositor_x11::backend::InjectInput::Button { pressed: true, .. }
+            ))
+            .count(),
+        1,
+        "a new press over Wayland was injected into X"
+    );
+}
+
+#[test]
+fn seatloom_button_press_survives_a_full_x_seat_queue() {
+    let fake = FakeSeatloom::start(b"session-credential", true);
+    let activation = fake.activation_seen;
+    let release = fake.release_activation;
+    thread::spawn(move || {
+        activation.recv().expect("activation seen");
+        release.send(()).expect("release activation");
+    });
+    let directory = tempfile::tempdir().expect("temp dir");
+    let socket = directory.path().join("wayland-0");
+    let ready = directory.path().join("ready.json");
+    let authority = directory.path().join("Xauthority");
+    let x11_sockets = directory.path().join("x11-sockets");
+    fs::create_dir_all(&x11_sockets).expect("x11 dir");
+    let env = startup_env_with_x11(&fake.socket, &socket, &ready, 81, &authority);
+    let backend = Arc::new(std::sync::Mutex::new(FakeXBackendState::default()));
+    let facts = Arc::new(std::sync::Mutex::new(FakeXFactsState::default()));
+    let xid = 0x55_0000;
+    facts
+        .lock()
+        .unwrap()
+        .pixels
+        .insert(xid, (4, vec![0x60; 4 * 4 * 4]));
+    backend
+        .lock()
+        .unwrap()
+        .events
+        .push_back(x11_surface_upsert(xid, 0, 0, 64, 48));
+    let config = AppConfig {
+        env,
+        credential: b"session-credential".to_vec(),
+        session_uid: nix::unistd::geteuid().as_raw(),
+    };
+    let mut app = App::start_with_x11_components(
+        config,
+        PathBuf::from("/proc"),
+        x11_sockets,
+        Box::new(FakeXBackend(backend.clone())),
+        Box::new(FakeXFacts(facts.clone())),
+    )
+    .expect("compositor starts");
+    assert!(wait_for(
+        &mut app,
+        |state| state.model().windows().iter().any(|window| window.mapped),
+        Duration::from_secs(5)
+    ));
+    {
+        let mut state = backend.lock().unwrap();
+        state.queue.clear();
+        state.delivered.clear();
+        state.capacity = Some(1);
+    }
+    // One Seatloom press injects motion and button back to back; with one
+    // free seat slot the button must stay pending instead of being dropped.
+    fake.events
+        .clone()
+        .send(Message::InputEvent(input_event(
+            30,
+            InputEventKind::Button,
+            0x110,
+            true,
+            0,
+            0,
+        )))
+        .expect("button");
+    assert!(
+        wait_for(
+            &mut app,
+            |_| backend
+                .lock()
+                .unwrap()
+                .delivered
+                .iter()
+                .any(|input| matches!(
+                    input,
+                    compositor_x11::backend::InjectInput::Button {
+                        x: 0,
+                        y: 0,
+                        button: 1,
+                        pressed: true,
+                    }
+                )),
+            Duration::from_secs(5)
+        ),
+        "the button press was dropped when the motion filled the seat queue"
+    );
 }

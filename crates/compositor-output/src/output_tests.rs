@@ -273,6 +273,7 @@ impl FrameSources for TestSources {
             height: image.height,
             stride: image.stride,
             format: image.format,
+            valid: compositor_core::Rect::new(0, 0, image.width as i32, image.height as i32),
             bytes: &image.pixels,
         })
     }

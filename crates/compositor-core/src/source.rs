@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::geometry::Rect;
 use crate::model::SurfaceId;
 
 /// One committed image, owned by the domain for as long as its revision is the
@@ -32,6 +33,10 @@ pub struct SourcePixels<'a> {
     pub height: u32,
     pub stride: u32,
     pub format: u32,
+    /// Window-local region these bytes actually represent; a source that only
+    /// knows part of its window describes that part. The remainder is unknown
+    /// and composition refuses to paint it.
+    pub valid: Rect,
     pub bytes: &'a [u8],
 }
 

@@ -32,6 +32,8 @@ pub enum RasterError {
     UnsupportedFormat,
     #[error("source image is smaller than the window geometry")]
     SourceTooSmall,
+    #[error("source {0:?} does not cover the part of the window this output shows")]
+    SourceOutsideValid(SurfaceId),
 }
 
 /// Blend the committed source pixels of every mapped window into a complete
@@ -52,6 +54,16 @@ pub fn compose(
             continue;
         };
         if !window.mapped {
+            continue;
+        }
+        // A window fully outside the output contributes no pixels; it must not
+        // block the frame by lacking a source.
+        let geometry = window.geometry;
+        let clip_left = geometry.x.max(0) as i64;
+        let clip_top = geometry.y.max(0) as i64;
+        let clip_right = (geometry.x as i64 + geometry.width as i64).clamp(0, i64::from(width));
+        let clip_bottom = (geometry.y as i64 + geometry.height as i64).clamp(0, i64::from(height));
+        if clip_right <= clip_left || clip_bottom <= clip_top {
             continue;
         }
         let Some(surface) = model.surface(window.surface) else {
@@ -84,6 +96,21 @@ pub fn compose(
                 || window.geometry.height as u32 > source.height)
         {
             return Err(RasterError::SourceTooSmall);
+        }
+        // The source may only vouch for part of the window. Paint exactly the
+        // part this output shows, and refuse instead of inventing the rest.
+        let valid_right = i64::from(source.valid.x) + i64::from(source.valid.width);
+        let valid_bottom = i64::from(source.valid.y) + i64::from(source.valid.height);
+        let local_left = clip_left - i64::from(geometry.x);
+        let local_top = clip_top - i64::from(geometry.y);
+        let local_right = clip_right - i64::from(geometry.x);
+        let local_bottom = clip_bottom - i64::from(geometry.y);
+        if local_left < i64::from(source.valid.x)
+            || local_top < i64::from(source.valid.y)
+            || local_right > valid_right
+            || local_bottom > valid_bottom
+        {
+            return Err(RasterError::SourceOutsideValid(surface.id));
         }
         blit_window(pixels, width, height, stride, window.geometry, source);
     }
