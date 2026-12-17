@@ -167,6 +167,7 @@ pub struct ReadyReport {
     pub producer_id: u64,
     pub domain_id: u64,
     pub seat_id: u64,
+    pub connection_generation: u32,
 }
 
 /// Atomically publish the readiness file with owner-only permissions.

@@ -21,7 +21,7 @@ use nix::sys::socket::{
     SockType, UnixAddr,
 };
 use seatloom_protocol::{
-    encode_record, parse_record, ActivateProducer, InputEvent, InputEventKind, Message,
+    encode_record, parse_record, ActivateProducer, InputEvent, InputEventKind, Message, Outputs,
     ProducerActive, ProtocolError, Reason, Revoked, TouchPhase, Welcome, HEADER_LEN, MAX_PAYLOAD,
 };
 
@@ -130,11 +130,24 @@ impl FakeSeatloom {
                 }
             });
 
-            loop {
-                let (header, message) = recv_message(&client);
-                if matches!(message, Message::Close) {
-                    send_message(&client, Message::CloseAck, header.request_id, 1);
-                    break;
+            // `App::drop` ignores a disconnect error by design, so the socket
+            // may close without a final `CLOSE`; both ends are valid here.
+            while let Some((header, message)) = recv_message_or_eof(&client) {
+                match message {
+                    Message::GetOutputs => send_message(
+                        &client,
+                        Message::Outputs(Outputs {
+                            output_revision: 1,
+                            outputs: Vec::new(),
+                        }),
+                        header.request_id,
+                        1,
+                    ),
+                    Message::Close => {
+                        send_message(&client, Message::CloseAck, header.request_id, 1);
+                        break;
+                    }
+                    _ => {}
                 }
             }
         });
@@ -151,6 +164,10 @@ impl FakeSeatloom {
 }
 
 fn recv_message(fd: &OwnedFd) -> (seatloom_protocol::Header, Message) {
+    recv_message_or_eof(fd).expect("peer closed before a record")
+}
+
+fn recv_message_or_eof(fd: &OwnedFd) -> Option<(seatloom_protocol::Header, Message)> {
     let mut buffer = vec![0u8; HEADER_LEN + MAX_PAYLOAD];
     let mut cmsg = Vec::with_capacity(1024);
     let read = {
@@ -159,10 +176,12 @@ fn recv_message(fd: &OwnedFd) -> (seatloom_protocol::Header, Message) {
             .expect("recv record");
         message.bytes
     };
-    assert!(read > 0, "peer closed before a record");
+    if read == 0 {
+        return None;
+    }
     let (header, payload) = parse_record(&buffer[..read], 0).expect("parse record");
     let decoded = Message::decode_payload(header.kind, payload).expect("decode message");
-    (header, decoded)
+    Some((header, decoded))
 }
 
 fn send_message(fd: &OwnedFd, message: Message, request_id: u64, generation: u32) {

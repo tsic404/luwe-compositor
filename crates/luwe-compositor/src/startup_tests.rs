@@ -165,6 +165,7 @@ fn readiness_file_is_owner_only_json() {
         producer_id: 5,
         domain_id: 6,
         seat_id: 7,
+        connection_generation: 4,
     };
     write_ready(&path, &report).expect("write ready");
     let text = fs::read_to_string(&path).expect("read ready");

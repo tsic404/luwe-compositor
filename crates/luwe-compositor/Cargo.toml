@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 compositor-core.workspace = true
+compositor-output.workspace = true
 compositor-wayland.workspace = true
 nix.workspace = true
 seatloom-protocol.workspace = true

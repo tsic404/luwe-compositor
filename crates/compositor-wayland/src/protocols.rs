@@ -7,11 +7,13 @@
 //! facts for the domain it runs in.
 
 use std::collections::HashMap;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use compositor_core::{
-    BufferInfo, ClientId as CoreClientId, ModelError, Point, Rect, Region, SessionModel,
-    SurfaceId as CoreSurfaceId, Transform, WindowId as CoreWindowId,
+    BufferInfo, ClientId as CoreClientId, FrameSources, ModelError, Point, Rect, Region,
+    SessionModel, SourceImage, SourcePixels, SurfaceId as CoreSurfaceId, Transform,
+    WindowId as CoreWindowId,
 };
 use wayland_backend::server::ClientId as BackendClientId;
 use wayland_protocols::xdg::shell::server::{
@@ -54,13 +56,26 @@ struct SurfaceUserData {
     aux: Arc<SurfaceAux>,
 }
 
+/// What the pending commit will attach: nothing changed since the last commit,
+/// an explicit buffer, or an explicit detachment. A commit without `attach`
+/// keeps the current buffer and its pixels.
+#[derive(Default)]
+enum PendingAttach {
+    #[default]
+    Unchanged,
+    Attached(wl_buffer::WlBuffer),
+    Detached,
+}
+
 #[derive(Default)]
 struct SurfaceAux {
     callbacks: Mutex<Vec<wl_callback::WlCallback>>,
-    attached: Mutex<Option<wl_buffer::WlBuffer>>,
+    attach: Mutex<PendingAttach>,
 }
 
 struct BufferData {
+    pool: Arc<OwnedFd>,
+    offset: u32,
     width: u32,
     height: u32,
     stride: u32,
@@ -73,6 +88,7 @@ struct RegionData {
 
 struct ShmPoolData {
     size: Mutex<i32>,
+    fd: Arc<OwnedFd>,
 }
 
 struct XdgSurfaceData {
@@ -100,6 +116,8 @@ pub struct EndpointState {
     reported_pointer_focus: Option<CoreWindowId>,
     last_pointer: Point,
     window_surfaces: HashMap<CoreWindowId, wl_surface::WlSurface>,
+    /// Pixels copied from the buffer committed for each surface revision.
+    images: HashMap<CoreSurfaceId, Arc<SourceImage>>,
 }
 
 impl EndpointState {
@@ -119,6 +137,7 @@ impl EndpointState {
             reported_pointer_focus: None,
             last_pointer: Point::default(),
             window_surfaces: HashMap::new(),
+            images: HashMap::new(),
         }
     }
 
@@ -142,6 +161,13 @@ impl EndpointState {
         self.login_generation
     }
 
+    /// Install the committed source pixels for one surface revision. The
+    /// native Wayland adapter calls this on commit; another source adapter
+    /// (for example X11) uses the same entry so composition reads one format.
+    pub fn install_source(&mut self, surface: CoreSurfaceId, image: SourceImage) {
+        self.images.insert(surface, Arc::new(image));
+    }
+
     /// Register an admitted connection in the domain model.
     pub fn admit(&mut self, backend: BackendClientId, uid: u32) -> CoreClientId {
         let core = self.model.begin_client(self.login_generation, uid);
@@ -161,6 +187,8 @@ impl EndpointState {
         let _ = self.model.end_client(record.core);
         self.window_surfaces
             .retain(|window, _| self.model.owns_window(*window));
+        self.images
+            .retain(|surface, _| self.model.surface(*surface).is_some());
         self.sync_focus();
     }
 
@@ -308,6 +336,7 @@ impl EndpointState {
         self.by_core.clear();
         self.seats.clear();
         self.window_surfaces.clear();
+        self.images.clear();
         self.reported_keyboard_focus = None;
         self.reported_pointer_focus = None;
     }
@@ -328,12 +357,45 @@ struct SurfaceItem {
 }
 
 fn apply_commit(state: &mut EndpointState, surface: SurfaceItem) {
-    let _ = state.model.commit_surface(surface.id);
-    let attached = surface.aux.attached.lock().expect("attached lock").take();
-    if let Some(buffer) = attached {
-        // Stage 1 never reads pixels, so the buffer is immediately reusable
-        // by the client. Domain output submission lands in stage 2.
-        buffer.release();
+    let frame = state.model.commit_surface(surface.id);
+    let revision = frame.as_ref().ok().map(|frame| frame.revision);
+    let pending = std::mem::replace(
+        &mut *surface.aux.attach.lock().expect("attach lock"),
+        PendingAttach::Unchanged,
+    );
+    match pending {
+        PendingAttach::Attached(buffer) => {
+            let captured = match (buffer.data::<BufferData>(), revision) {
+                (Some(info), Some(revision)) => capture_source(info, revision),
+                _ => None,
+            };
+            // The pixels are copied before the client may reuse its buffer.
+            buffer.release();
+            match captured {
+                Some(image) => {
+                    state.images.insert(surface.id, Arc::new(image));
+                }
+                None => {
+                    state.images.remove(&surface.id);
+                }
+            }
+        }
+        PendingAttach::Detached => {
+            state.images.remove(&surface.id);
+        }
+        PendingAttach::Unchanged => {
+            // The commit changed attributes only; the current buffer and its
+            // pixels stay current under the new revision.
+            if let (Some(revision), Some(existing)) =
+                (revision, state.images.get(&surface.id).cloned())
+            {
+                let updated = SourceImage {
+                    revision,
+                    ..(*existing).clone()
+                };
+                state.images.insert(surface.id, Arc::new(updated));
+            }
+        }
     }
     let callbacks: Vec<wl_callback::WlCallback> = surface
         .aux
@@ -346,6 +408,50 @@ fn apply_commit(state: &mut EndpointState, surface: SurfaceItem) {
         callback.done(0);
     }
     state.sync_focus();
+}
+
+/// Copy the bounded region of a committed `wl_shm` buffer. A short or failed
+/// read leaves no image, so the frame that needs it is refused instead of
+/// being composed from stale pixels.
+fn capture_source(info: &BufferData, revision: u64) -> Option<SourceImage> {
+    if info.width == 0 || info.height == 0 || info.stride < info.width.saturating_mul(4) {
+        return None;
+    }
+    let len = usize::try_from(u64::from(info.stride).checked_mul(u64::from(info.height))?).ok()?;
+    let mut pixels = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        let offset = i64::from(info.offset).checked_add(filled as i64)?;
+        let read = nix::sys::uio::pread(info.pool.as_fd(), &mut pixels[filled..], offset).ok()?;
+        if read == 0 {
+            return None;
+        }
+        filled += read;
+    }
+    Some(SourceImage {
+        revision,
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        format: info.format,
+        pixels: pixels.into(),
+    })
+}
+
+impl FrameSources for EndpointState {
+    fn source(&self, surface: CoreSurfaceId, revision: u64) -> Option<SourcePixels<'_>> {
+        let image = self.images.get(&surface)?;
+        if image.revision != revision {
+            return None;
+        }
+        Some(SourcePixels {
+            width: image.width,
+            height: image.height,
+            stride: image.stride,
+            format: image.format,
+            bytes: &image.pixels,
+        })
+    }
 }
 
 impl GlobalDispatch<wl_compositor::WlCompositor, ()> for EndpointState {
@@ -458,7 +564,10 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for EndpointState {
                     })
                 });
                 let _ = state.model.attach_buffer(data.id, pending);
-                *data.aux.attached.lock().expect("attached lock") = buffer;
+                *data.aux.attach.lock().expect("attach lock") = match buffer {
+                    Some(buffer) => PendingAttach::Attached(buffer),
+                    None => PendingAttach::Detached,
+                };
             }
             wl_surface::Request::Damage {
                 x,
@@ -594,11 +703,9 @@ impl Dispatch<wl_shm::WlShm, ()> for EndpointState {
                 id,
                 ShmPoolData {
                     size: Mutex::new(bounded),
+                    fd: Arc::new(fd),
                 },
             );
-            // The pool fd is not mapped in stage 1: no pixels are read before
-            // Domain output submission exists.
-            drop(fd);
         }
     }
 }
@@ -640,6 +747,8 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for EndpointState {
                     data_init.init(
                         id,
                         BufferData {
+                            pool: data.fd.clone(),
+                            offset: offset as u32,
                             width: width as u32,
                             height: height as u32,
                             stride: stride as u32,
@@ -650,6 +759,8 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for EndpointState {
                     data_init.init(
                         id,
                         BufferData {
+                            pool: data.fd.clone(),
+                            offset: 0,
                             width: 0,
                             height: 0,
                             stride: 0,

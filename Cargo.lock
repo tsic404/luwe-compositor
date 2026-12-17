@@ -44,6 +44,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "compositor-output"
+version = "0.1.0"
+dependencies = [
+ "compositor-core",
+ "nix",
+ "seatloom-protocol",
+ "seatloom-sdk",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "compositor-wayland"
 version = "0.1.0"
 dependencies = [
@@ -119,6 +131,7 @@ name = "luwe-compositor"
 version = "0.1.0"
 dependencies = [
  "compositor-core",
+ "compositor-output",
  "compositor-wayland",
  "nix",
  "seatloom-protocol",

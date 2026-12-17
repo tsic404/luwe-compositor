@@ -2,3 +2,7 @@
 
 pub mod app;
 pub mod startup;
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod session_tests;

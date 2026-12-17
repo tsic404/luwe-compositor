@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::thread;
 
 use compositor_core::Point;
+use compositor_output::{Diagnostic, OutputSet};
 use compositor_wayland::endpoint::{Endpoint, EndpointConfig, EndpointError};
 use compositor_wayland::protocols::EndpointState;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -48,6 +49,10 @@ pub enum AppError {
     Signals(io::Error),
     #[error("readiness file: {0}")]
     Ready(io::Error),
+    #[error("the producer connection is gone")]
+    ProducerGone,
+    #[error("the domain output path is revoked")]
+    OutputRevoked,
 }
 
 /// A started compositor instance. The endpoint is listening and the Seatloom
@@ -60,6 +65,9 @@ pub struct App {
     wake_rx: File,
     sdk_events: Receiver<Event>,
     shutdown: Arc<AtomicBool>,
+    outputs: OutputSet,
+    refresh_outputs: bool,
+    output_diagnostics: Vec<Diagnostic>,
 }
 
 impl App {
@@ -95,11 +103,9 @@ impl App {
         let (event_tx, sdk_events) = mpsc::channel();
         let sdk_wake = wake_tx.try_clone()?;
         let callback = Arc::new(move |event: Event| {
-            let forward = matches!(
-                event.kind,
-                EventKind::Input { .. } | EventKind::Revoked { .. }
-            );
-            if forward && event_tx.send(event).is_ok() {
+            // Every protocol event is routed on the main loop; output receipts
+            // must be applied in the order the connection delivered them.
+            if event_tx.send(event).is_ok() {
                 let _ = nix::unistd::write(&sdk_wake, &[1u8]);
             }
         });
@@ -132,12 +138,16 @@ impl App {
             producer_id: active.producer_id,
             domain_id: active.domain_id,
             seat_id: active.seat_id,
+            connection_generation: active.connection_generation,
         };
         write_ready(&env.ready_file, &report).map_err(AppError::Ready)?;
         if let Ok(line) = serde_json::to_string(&report) {
             eprintln!("luwe-compositor: ready {line}");
         }
 
+        let generation = u64::from(client.producer().connection_generation);
+        let mut outputs = OutputSet::new(generation);
+        outputs.set_negotiated(client.negotiated_capabilities());
         Ok(App {
             endpoint,
             state,
@@ -146,6 +156,9 @@ impl App {
             wake_rx,
             sdk_events,
             shutdown,
+            outputs,
+            refresh_outputs: false,
+            output_diagnostics: Vec::new(),
         })
     }
 
@@ -197,6 +210,7 @@ impl App {
                 self.endpoint.flush()?;
             }
         }
+        self.service_outputs();
         Ok(())
     }
 
@@ -208,7 +222,7 @@ impl App {
 
     fn route_sdk_events(&mut self) {
         while let Ok(event) = self.sdk_events.try_recv() {
-            match event.kind {
+            match &event.kind {
                 EventKind::Input {
                     kind,
                     code,
@@ -217,7 +231,7 @@ impl App {
                     y,
                     ..
                 } => {
-                    let point = Point::new(x, y);
+                    let point = Point::new(*x, *y);
                     match kind {
                         InputEventKind::Motion
                         | InputEventKind::MotionAbsolute
@@ -226,14 +240,91 @@ impl App {
                         }
                         InputEventKind::Button => {
                             self.state.pointer_motion(point);
-                            self.state.pointer_button(code, pressed);
+                            self.state.pointer_button(*code, *pressed);
                         }
                         InputEventKind::Key => {}
                     }
                 }
-                EventKind::Revoked { .. } => self.revoke_producer(),
-                _ => {}
+                EventKind::Revoked { .. } => {
+                    self.outputs.revoke();
+                    self.revoke_producer();
+                }
+                EventKind::CapabilitiesChanged { .. } => {
+                    // Admission follows the effective set of the current
+                    // generation, never the one from the initial handshake.
+                    if let Some(client) = self.seatloom.as_ref() {
+                        self.outputs
+                            .set_negotiated(client.negotiated_capabilities());
+                    }
+                    self.refresh_outputs = true;
+                    self.outputs.invalidate();
+                }
+                EventKind::OutputsChanged { .. } => {
+                    self.refresh_outputs = true;
+                    self.outputs.invalidate();
+                }
+                _ => {
+                    if let Some(client) = self.seatloom.as_ref() {
+                        self.outputs.observe(client, &event);
+                    }
+                }
             }
+        }
+    }
+
+    /// Apply pending output or capability changes and submit a frame when the
+    /// window tree has changed since the last serviced commit.
+    fn service_outputs(&mut self) {
+        if self.seatloom.is_none() || self.shutdown.load(Ordering::SeqCst) {
+            self.report_output_diagnostics();
+            return;
+        }
+        if self.refresh_outputs {
+            self.refresh_outputs = false;
+            self.outputs.invalidate();
+        }
+        if let Some(client) = self.seatloom.as_ref() {
+            let commits = self.state.model().commit_count();
+            self.outputs
+                .service(client, self.state.model(), &self.state, commits);
+        }
+        self.report_output_diagnostics();
+    }
+
+    /// Submit the newest committed frame once, if an authorized output exists.
+    /// A revoked output is refused through this entry too, not only because the
+    /// process is closing.
+    pub fn submit_domain_frame(&mut self) -> Result<(), AppError> {
+        let Some(client) = self.seatloom.as_ref() else {
+            return Err(AppError::ProducerGone);
+        };
+        if self.outputs.any_revoked() {
+            return Err(AppError::OutputRevoked);
+        }
+        let commits = self.state.model().commit_count();
+        self.outputs
+            .service(client, self.state.model(), &self.state, commits);
+        self.report_output_diagnostics();
+        Ok(())
+    }
+
+    pub fn outputs(&self) -> &OutputSet {
+        &self.outputs
+    }
+
+    /// Diagnostics observed through the production entry. They are also written
+    /// to stderr so a supervisor or operator sees the stable refusal code.
+    pub fn output_diagnostics(&self) -> &[Diagnostic] {
+        &self.output_diagnostics
+    }
+
+    fn report_output_diagnostics(&mut self) {
+        for diagnostic in self.outputs.drain_diagnostics() {
+            eprintln!("luwe-compositor: output: {}", diagnostic.render());
+            if self.output_diagnostics.len() == 16 {
+                self.output_diagnostics.remove(0);
+            }
+            self.output_diagnostics.push(diagnostic);
         }
     }
 
