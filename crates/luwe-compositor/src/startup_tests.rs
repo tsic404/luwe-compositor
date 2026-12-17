@@ -166,6 +166,7 @@ fn readiness_file_is_owner_only_json() {
         domain_id: 6,
         seat_id: 7,
         connection_generation: 4,
+        x11: None,
     };
     write_ready(&path, &report).expect("write ready");
     let text = fs::read_to_string(&path).expect("read ready");
@@ -186,4 +187,70 @@ fn readiness_file_is_owner_only_json() {
     let text = fs::read_to_string(&path).expect("read ready");
     let reused: serde_json::Value = serde_json::from_str(&text).expect("json");
     assert_eq!(reused["endpoint_generation"], 100);
+}
+
+#[test]
+fn x11_display_and_authority_are_parsed_together() {
+    let mut entries = pairs();
+    entries.push((ENV_X11_DISPLAY.to_string(), "7".to_string()));
+    entries.push((
+        ENV_X11_AUTHORITY.to_string(),
+        "/run/user/1000/Xauthority".to_string(),
+    ));
+    let env = StartupEnv::from_pairs(entries).expect("valid env");
+    let x11 = env.x11.expect("x11");
+    assert_eq!(x11.display, 7);
+    assert_eq!(
+        x11.authority_path,
+        PathBuf::from("/run/user/1000/Xauthority")
+    );
+}
+
+#[test]
+fn half_an_x11_environment_is_refused() {
+    let mut entries = pairs();
+    entries.push((ENV_X11_DISPLAY.to_string(), "7".to_string()));
+    assert!(matches!(
+        StartupEnv::from_pairs(entries),
+        Err(StartupError::Invalid {
+            name: ENV_X11_DISPLAY,
+            ..
+        })
+    ));
+
+    let mut entries = pairs();
+    entries.push((
+        ENV_X11_AUTHORITY.to_string(),
+        "/run/user/1000/Xauthority".to_string(),
+    ));
+    assert!(StartupEnv::from_pairs(entries).is_err());
+}
+
+#[test]
+fn invalid_x11_display_and_authority_are_refused() {
+    for display in ["not-a-number", "65536", "-1"] {
+        let mut entries = pairs();
+        entries.push((ENV_X11_DISPLAY.to_string(), display.to_string()));
+        entries.push((
+            ENV_X11_AUTHORITY.to_string(),
+            "/run/user/1000/Xauthority".to_string(),
+        ));
+        assert!(matches!(
+            StartupEnv::from_pairs(entries),
+            Err(StartupError::Invalid {
+                name: ENV_X11_DISPLAY,
+                ..
+            })
+        ));
+    }
+    let mut entries = pairs();
+    entries.push((ENV_X11_DISPLAY.to_string(), "7".to_string()));
+    entries.push((ENV_X11_AUTHORITY.to_string(), "Xauthority".to_string()));
+    assert!(matches!(
+        StartupEnv::from_pairs(entries),
+        Err(StartupError::Invalid {
+            name: ENV_X11_AUTHORITY,
+            ..
+        })
+    ));
 }

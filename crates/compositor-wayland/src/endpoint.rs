@@ -21,8 +21,8 @@ use wayland_server::backend::ClientData;
 use wayland_server::protocol::{wl_compositor, wl_seat, wl_shm};
 use wayland_server::{Display, ListeningSocket};
 
-use crate::admission::verify_peer;
 use crate::protocols::EndpointState;
+use compositor_core::peer::verify_peer;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;

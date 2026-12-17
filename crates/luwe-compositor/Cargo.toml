@@ -10,6 +10,7 @@ publish.workspace = true
 compositor-core.workspace = true
 compositor-output.workspace = true
 compositor-wayland.workspace = true
+compositor-x11.workspace = true
 nix.workspace = true
 seatloom-protocol.workspace = true
 seatloom-sdk.workspace = true

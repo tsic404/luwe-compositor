@@ -92,6 +92,7 @@ impl FrameSources for Sources {
             height: image.height,
             stride: image.stride,
             format: image.format,
+            valid: Rect::new(0, 0, image.width as i32, image.height as i32),
             bytes: &image.pixels,
         })
     }
@@ -272,5 +273,41 @@ fn a_short_buffer_or_stride_is_refused() {
     assert_eq!(
         compose(&mut pixels, WIDTH, HEIGHT, 4, &model, &Sources::default()),
         Err(RasterError::StrideTooSmall)
+    );
+}
+
+#[test]
+fn a_source_that_only_covers_part_of_the_visible_window_refuses_the_frame() {
+    let mut model = SessionModel::new(1);
+    add_window(&mut model, Point::new(10, 2));
+    let surface = model.surfaces()[0].id;
+    let full = Sources::pattern(&model);
+
+    struct Narrow<'a> {
+        inner: &'a Sources,
+        surface: SurfaceId,
+        valid: Rect,
+    }
+    impl FrameSources for Narrow<'_> {
+        fn source(&self, surface: SurfaceId, revision: u64) -> Option<SourcePixels<'_>> {
+            let source = self.inner.source(surface, revision)?;
+            if surface != self.surface {
+                return Some(source);
+            }
+            Some(SourcePixels {
+                valid: self.valid,
+                ..source
+            })
+        }
+    }
+    let narrow = Narrow {
+        inner: &full,
+        surface,
+        valid: Rect::new(0, 0, 4, 4),
+    };
+    let mut pixels = vec![0u8; (STRIDE * HEIGHT) as usize];
+    assert_eq!(
+        compose(&mut pixels, WIDTH, HEIGHT, STRIDE, &model, &narrow),
+        Err(RasterError::SourceOutsideValid(surface))
     );
 }

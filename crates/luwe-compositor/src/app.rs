@@ -1,10 +1,11 @@
-//! Process wiring: bounded startup, Seatloom producer connection, Wayland
-//! endpoint and readiness publication.
+//! Process wiring: bounded startup, Seatloom producer connection, Wayland and
+//! optional X11 endpoints, and readiness publication.
 //!
-//! Readiness is published only after the Wayland socket is listening and the
-//! Seatloom producer handshake has completed. A failure anywhere in startup
-//! fails only this process: the session supervisor and `seatloomd` are never
-//! signalled, and dropping the endpoint removes this login's socket.
+//! Readiness is published only after the Wayland socket is listening, the
+//! Seatloom producer handshake has completed, and the configured X11 endpoint
+//! has started. A failure anywhere in startup fails only this process: the
+//! session supervisor and `seatloomd` are never signalled, and dropping the
+//! endpoints removes this login's sockets and authority file.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -16,10 +17,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 
-use compositor_core::Point;
+use compositor_core::{FrameSources, Point, SourcePixels, SurfaceId};
 use compositor_output::{Diagnostic, OutputSet};
 use compositor_wayland::endpoint::{Endpoint, EndpointConfig, EndpointError};
 use compositor_wayland::protocols::EndpointState;
+use compositor_x11::{WindowFacts, X11Adapter, X11Config, XServerBackend};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use seatloom_protocol::InputEventKind;
 use seatloom_sdk::{Client, ConnectOptions, Event, EventKind, EventMode, SdkError};
@@ -33,6 +35,20 @@ pub struct AppConfig {
     pub env: StartupEnv,
     pub credential: Vec<u8>,
     pub session_uid: u32,
+}
+
+/// One domain's source pixels: native Wayland first, then the X11 adapter.
+struct DomainSources<'a> {
+    wayland: &'a dyn FrameSources,
+    x11: Option<&'a dyn FrameSources>,
+}
+
+impl FrameSources for DomainSources<'_> {
+    fn source(&self, surface: SurfaceId, revision: u64) -> Option<SourcePixels<'_>> {
+        self.wayland
+            .source(surface, revision)
+            .or_else(|| self.x11.and_then(|x11| x11.source(surface, revision)))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +69,8 @@ pub enum AppError {
     ProducerGone,
     #[error("the domain output path is revoked")]
     OutputRevoked,
+    #[error("X11 source: {0}")]
+    X11(#[from] compositor_x11::AdapterError),
 }
 
 /// A started compositor instance. The endpoint is listening and the Seatloom
@@ -68,6 +86,14 @@ pub struct App {
     outputs: OutputSet,
     refresh_outputs: bool,
     output_diagnostics: Vec<Diagnostic>,
+    x11: Option<X11Adapter>,
+    pointer: Point,
+}
+
+/// Test seam: components that replace the dynamically loaded libxserver.
+struct X11Override {
+    socket_dir: PathBuf,
+    components: Option<(Box<dyn XServerBackend>, Box<dyn WindowFacts>)>,
 }
 
 impl App {
@@ -79,6 +105,32 @@ impl App {
         config: AppConfig,
         proc_root: PathBuf,
     ) -> Result<App, AppError> {
+        Self::start_inner(config, proc_root, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_x11_components(
+        config: AppConfig,
+        proc_root: PathBuf,
+        socket_dir: PathBuf,
+        backend: Box<dyn XServerBackend>,
+        facts: Box<dyn WindowFacts>,
+    ) -> Result<App, AppError> {
+        Self::start_inner(
+            config,
+            proc_root,
+            Some(X11Override {
+                socket_dir,
+                components: Some((backend, facts)),
+            }),
+        )
+    }
+
+    fn start_inner(
+        config: AppConfig,
+        proc_root: PathBuf,
+        x11_override: Option<X11Override>,
+    ) -> Result<App, AppError> {
         let AppConfig {
             env,
             credential,
@@ -86,14 +138,14 @@ impl App {
         } = config;
 
         // Listen first so the readiness report can only describe a bound socket.
-        let (endpoint, state) = Endpoint::bind_with_proc_root(
+        let (endpoint, mut state) = Endpoint::bind_with_proc_root(
             EndpointConfig {
                 socket_path: env.socket_path.clone(),
                 login_generation: env.login_generation,
                 login_session: env.login_session.clone(),
                 session_uid,
             },
-            proc_root,
+            proc_root.clone(),
         )?;
 
         let (wake_rx_fd, wake_tx_fd) = nix::unistd::pipe().map_err(AppError::Pipe)?;
@@ -126,6 +178,38 @@ impl App {
                 }
             })?;
 
+        let (socket_dir, components) = match x11_override {
+            Some(override_) => (override_.socket_dir, override_.components),
+            None => (PathBuf::from("/tmp/.X11-unix"), None),
+        };
+        let x11 = match env.x11.as_ref() {
+            Some(startup) => {
+                let config = X11Config {
+                    display: startup.display,
+                    socket_dir,
+                    authority_path: startup.authority_path.clone(),
+                    login_generation: env.login_generation,
+                    endpoint_generation: endpoint.identity().endpoint_generation,
+                    login_session: env.login_session.clone(),
+                    session_uid,
+                    proc_root: proc_root.clone(),
+                    root_width: compositor_x11::DEFAULT_ROOT_WIDTH,
+                    root_height: compositor_x11::DEFAULT_ROOT_HEIGHT,
+                    max_queued_input: 64,
+                };
+                Some(match components {
+                    Some((backend, facts)) => X11Adapter::start_with_components(
+                        config,
+                        state.model_mut(),
+                        backend,
+                        facts,
+                    )?,
+                    None => X11Adapter::start(config, state.model_mut())?,
+                })
+            }
+            None => None,
+        };
+
         let active = client.producer();
         let (version_major, version_minor) = client.version();
         let report = ReadyReport {
@@ -139,6 +223,7 @@ impl App {
             domain_id: active.domain_id,
             seat_id: active.seat_id,
             connection_generation: active.connection_generation,
+            x11: x11.as_ref().map(X11Adapter::ready),
         };
         write_ready(&env.ready_file, &report).map_err(AppError::Ready)?;
         if let Ok(line) = serde_json::to_string(&report) {
@@ -159,6 +244,8 @@ impl App {
             outputs,
             refresh_outputs: false,
             output_diagnostics: Vec::new(),
+            x11,
+            pointer: Point::new(0, 0),
         })
     }
 
@@ -172,6 +259,10 @@ impl App {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    pub fn x11(&self) -> Option<&X11Adapter> {
+        self.x11.as_ref()
     }
 
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
@@ -202,6 +293,14 @@ impl App {
         if display_ready {
             self.endpoint.dispatch(&mut self.state)?;
         }
+        // Settle X11 before routing Seatloom input: input injection is
+        // hit-tested against libxserver's live X tree, while the domain hit
+        // comes from the model. Draining the adapter first keeps both on the
+        // same tree, including a restack that arrived in this round.
+        if let Some(x11) = self.x11.as_mut() {
+            x11.poll(self.state.model_mut())
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        }
         if wake_ready {
             let mut buffer = [0u8; 64];
             let _ = self.wake_rx.read(&mut buffer);
@@ -215,6 +314,9 @@ impl App {
     }
 
     fn revoke_producer(&mut self) {
+        if let Some(x11) = self.x11.as_mut() {
+            x11.shutdown(self.state.model_mut());
+        }
         self.endpoint.shutdown(&mut self.state);
         let _ = std::fs::remove_file(&self.ready_file);
         self.shutdown.store(true, Ordering::SeqCst);
@@ -231,18 +333,39 @@ impl App {
                     y,
                     ..
                 } => {
-                    let point = Point::new(*x, *y);
                     match kind {
-                        InputEventKind::Motion
-                        | InputEventKind::MotionAbsolute
-                        | InputEventKind::Touch => {
-                            self.state.pointer_motion(point);
+                        InputEventKind::Motion => {
+                            self.pointer = seat_motion_relative(self.pointer, *x, *y);
+                            self.route_pointer_motion();
+                        }
+                        InputEventKind::MotionAbsolute | InputEventKind::Touch => {
+                            self.pointer = Point::new(*x, *y);
+                            self.route_pointer_motion();
                         }
                         InputEventKind::Button => {
-                            self.state.pointer_motion(point);
-                            self.state.pointer_button(*code, *pressed);
+                            // Seatloom sends only the Linux button code for a
+                            // button event; the position is the pointer carried
+                            // from the preceding motion events.
+                            let point = self.pointer;
+                            let _ = self.state.pointer_motion(point);
+                            let hit = self.state.pointer_button(*code, *pressed);
+                            if let Some(x11) = self.x11.as_mut() {
+                                x11.pointer_button(
+                                    self.state.model(),
+                                    hit,
+                                    x_button(*code),
+                                    *pressed,
+                                );
+                                x11.sync_x_stacking(self.state.model_mut());
+                            }
                         }
-                        InputEventKind::Key => {}
+                        InputEventKind::Key => {
+                            if let Some(keycode) = x_keycode(*code) {
+                                if let Some(x11) = self.x11.as_mut() {
+                                    x11.key(self.state.model(), keycode, *pressed);
+                                }
+                            }
+                        }
                     }
                 }
                 EventKind::Revoked { .. } => {
@@ -272,6 +395,14 @@ impl App {
         }
     }
 
+    fn route_pointer_motion(&mut self) {
+        let point = self.pointer;
+        let hit = self.state.pointer_motion(point);
+        if let Some(x11) = self.x11.as_mut() {
+            x11.pointer_motion(self.state.model(), hit, point);
+        }
+    }
+
     /// Apply pending output or capability changes and submit a frame when the
     /// window tree has changed since the last serviced commit.
     fn service_outputs(&mut self) {
@@ -285,8 +416,9 @@ impl App {
         }
         if let Some(client) = self.seatloom.as_ref() {
             let commits = self.state.model().commit_count();
+            let sources = domain_sources(&self.state, self.x11.as_ref());
             self.outputs
-                .service(client, self.state.model(), &self.state, commits);
+                .service(client, self.state.model(), &sources, commits);
         }
         self.report_output_diagnostics();
     }
@@ -302,8 +434,9 @@ impl App {
             return Err(AppError::OutputRevoked);
         }
         let commits = self.state.model().commit_count();
+        let sources = domain_sources(&self.state, self.x11.as_ref());
         self.outputs
-            .service(client, self.state.model(), &self.state, commits);
+            .service(client, self.state.model(), &sources, commits);
         self.report_output_diagnostics();
         Ok(())
     }
@@ -346,6 +479,40 @@ impl Drop for App {
     }
 }
 
+/// The domain's source pixels, assembled exactly as the output entry uses
+/// them. Tests call this same function to catch a dropped X11 source.
+fn domain_sources<'a>(state: &'a EndpointState, x11: Option<&'a X11Adapter>) -> DomainSources<'a> {
+    DomainSources {
+        wayland: state,
+        x11: x11.map(|x11| x11 as &dyn FrameSources),
+    }
+}
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+
+fn seat_motion_relative(current: Point, x: i32, y: i32) -> Point {
+    Point::new(current.x.saturating_add(x), current.y.saturating_add(y))
+}
+
+/// Map a Linux input button code to an X11 button number. Buttons outside the
+/// wired set have no X11 equivalent and are not injected.
+fn x_button(code: u32) -> Option<u32> {
+    match code {
+        0x110 => Some(1),
+        0x111 => Some(3),
+        0x112 => Some(2),
+        0x113 => Some(8),
+        0x114 => Some(9),
+        _ => None,
+    }
+}
+
+/// Linux key codes start at 8 less than the corresponding X11 keycode.
+fn x_keycode(code: u32) -> Option<u32> {
+    if code == 0 {
+        return None;
+    }
+    let keycode = code.checked_add(8)?;
+    (keycode <= 255).then_some(keycode)
+}

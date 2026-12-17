@@ -4,6 +4,7 @@ members = [
     "crates/compositor-core",
     "crates/compositor-output",
     "crates/compositor-wayland",
+    "crates/compositor-x11",
     "crates/luwe-compositor",
 ]
 
@@ -17,6 +18,7 @@ publish = false
 compositor-core = { path = "crates/compositor-core" }
 compositor-output = { path = "crates/compositor-output" }
 compositor-wayland = { path = "crates/compositor-wayland" }
+compositor-x11 = { path = "crates/compositor-x11" }
 seatloom-sdk = { git = "https://github.com/tsic404/seatloom", rev = "851e6d7fe00cc1acb37c96b8f33ac4243d44f526", package = "seatloom-sdk" }
 seatloom-protocol = { git = "https://github.com/tsic404/seatloom", rev = "851e6d7fe00cc1acb37c96b8f33ac4243d44f526", package = "seatloom-protocol" }
 nix = { version = "0.29", features = ["fs", "net", "poll", "socket", "user", "uio"] }
